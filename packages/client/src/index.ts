@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readInvocationOutput } from "./invocation-output.ts";
+export type { InvocationOutput } from "./invocation-output.ts";
 import type {
   Accounts,
   DeviceShare,
@@ -39,6 +41,8 @@ import {
   type ToolId
 } from "../../protocol/src/index.ts";
 import type { CollaborationScope, Delegation } from "../../protocol/src/index.ts";
+import { WorkspaceSessionCreatedSchema, type WorkspaceSessionCreate,
+  type WorkspaceSessionCreated } from "../../protocol/src/workspace.ts";
 
 type Fetch = typeof globalThis.fetch;
 
@@ -279,6 +283,7 @@ function absolutePathTarget(context: InvocationContext): Invocation["target"] {
 }
 
 export function buildInvocation(input: {
+  invocationId?: string;
   context: InvocationContext;
   tool: string;
   args: unknown;
@@ -351,7 +356,7 @@ export function buildInvocation(input: {
           : input.context.rootIds;
   return InvocationSchema.parse({
     schemaVersion: "0.1",
-    invocationId: createId("inv"),
+    invocationId: input.invocationId ?? createId("inv"),
     attemptId: createId("att"),
     accountId: input.context.accountId,
     actor: { type: "agent", id: input.context.actorId },
@@ -424,6 +429,24 @@ export class AdcClient {
         ...selection
       };
     return { cookie: this.credential.cookie, origin: new URL(this.baseUrl).origin, ...selection };
+  }
+
+  async outputProtocol(signal?: AbortSignal): Promise<boolean> {
+    try {
+      const response = await this.request("/api/v1/output/protocol", signal ? { signal } : {}) as { version?: number };
+      return response.version === 1;
+    } catch (error) {
+      if (error instanceof AdcClientError && error.statusCode === 404) return false;
+      throw error;
+    }
+  }
+  invocationOutput(invocationId: string, signal?: AbortSignal) {
+    return readInvocationOutput(async (after, epoch, connectionSignal) => {
+      const query = new URLSearchParams({ after: String(after), ...(epoch ? { epoch } : {}) });
+      return this.fetcher(`${this.baseUrl}/api/v1/invocations/${encodeURIComponent(invocationId)}/output?${query}`, {
+        signal: connectionSignal, redirect: "error", headers: { ...this.headers(), accept: "text/event-stream" }
+      });
+    }, signal);
   }
 
   private async request(path: string, init: RequestInit = {}): Promise<unknown> {
@@ -561,6 +584,8 @@ export class AdcClient {
       }
     | {
         kind: "agent";
+        credentialKind?: "agent" | "oauth";
+        accountName?: string;
         context: InvocationContext;
         grant: { allowedTools: ToolId[]; name: string };
       }
@@ -923,6 +948,29 @@ export class AdcClient {
     })) as { revoked: true };
   }
 
+  async openWorkspaceSession(input: WorkspaceSessionCreate): Promise<WorkspaceSessionCreated> {
+    return WorkspaceSessionCreatedSchema.parse(await this.request("/api/v1/workspace/sessions", {
+      method: "POST", body: JSON.stringify(input)
+    }));
+  }
+  async requestWorkspaceConsent(input: WorkspaceSessionCreate): Promise<{ consentId: string; consentUrl: string; state: string; expiresAt?: string }> {
+    return await this.request("/api/v1/workspace/consents", {
+      method: "POST", body: JSON.stringify(input)
+    }) as { consentId: string; consentUrl: string; state: string; expiresAt?: string };
+  }
+  async exchangeWorkspaceConsent(consentId: string): Promise<WorkspaceSessionCreated> {
+    return WorkspaceSessionCreatedSchema.parse(await this.request("/api/v1/workspace/sessions", {
+      method: "POST", body: JSON.stringify({ consentId })
+    }));
+  }
+  async refreshWorkspaceTicket(sessionId: string): Promise<WorkspaceSessionCreated> {
+    return WorkspaceSessionCreatedSchema.parse(await this.request(
+      `/api/v1/workspace/sessions/${encodeURIComponent(sessionId)}/ticket`, { method: "POST", body: "{}" }));
+  }
+  async closeWorkspaceSession(sessionId: string): Promise<void> {
+    await this.request(`/api/v1/workspace/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE", body: "{}" });
+  }
+
   async invoke(
     input: Invocation,
     options: { waitMs?: number; signal?: AbortSignal } = {}
@@ -1031,11 +1079,30 @@ export class AdcClient {
   }
 
   /** Call after retaining the complete result locally. Acknowledgment starts a retry grace period. */
-  async acknowledgeResult(invocationId: string): Promise<void> {
-    await this.request(`/api/v1/invocations/${encodeURIComponent(invocationId)}/consumed`, {
-      method: "POST",
-      body: "{}"
-    });
+  async acknowledgeResult(invocationId: string): Promise<void>;
+  async acknowledgeResult(
+    invocationId: string,
+    options: { retireInput: true }
+  ): Promise<{
+    accepted: boolean;
+    inputRetirementAccepted?: boolean;
+  }>;
+  async acknowledgeResult(
+    invocationId: string,
+    options: { retireInput?: boolean } = {}
+  ): Promise<void | {
+    accepted: boolean;
+    inputRetirementAccepted?: boolean;
+  }> {
+    const result = await this.request(
+      `/api/v1/invocations/${encodeURIComponent(invocationId)}/consumed`,
+      {
+        method: "POST",
+        body: JSON.stringify(options)
+      }
+    );
+    if (options.retireInput)
+      return result as { accepted: boolean; inputRetirementAccepted?: boolean };
   }
 
   /** Pass the bytes actually received, after saving them. The server verifies size and SHA-256. */
@@ -1049,3 +1116,5 @@ export class AdcClient {
     });
   }
 }
+
+export { windowsInstallCommand, type WindowsInstallOptions } from "./install-command.ts";

@@ -1,0 +1,51 @@
+name: Public downloads
+on:
+  workflow_run:
+    workflows: ["ADC CI"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      ci-run:
+        description: Successful main ADC CI run containing service and client-tools
+        type: string
+        required: true
+      check-only:
+        description: Validate provenance and all package hashes without publishing
+        type: boolean
+        default: true
+permissions:
+  contents: read
+  actions: read
+  id-token: write
+concurrency:
+  group: adc-public-downloads
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event != 'pull_request'))
+    environment: production
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Publish qualified public files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEPLOY_ROLE_ARN: ${{ vars.DEPLOY_ROLE_ARN }}
+          DEPLOY_OIDC_PROVIDER_ARN: ${{ vars.DEPLOY_OIDC_PROVIDER_ARN }}
+          CI_RUN: ${{ inputs.ci-run || github.event.workflow_run.id }}
+          CHECK_ONLY: ${{ inputs.check-only }}
+        run: |
+          args=(--ci-run "$CI_RUN")
+          if [ "$CHECK_ONLY" = true ]; then args+=(--check-only); fi
+          python3 scripts/cdn/publish.py "${args[@]}"
+      - name: Verify complete CDN files and Range
+        if: github.event_name == 'workflow_run' || inputs.check-only == false
+        run: python3 scripts/cdn/verify.py

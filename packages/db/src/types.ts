@@ -175,6 +175,8 @@ export interface DispatchRecord {
   detailsRetiredAt?: string;
   summaryRetiredAt?: string;
   resultExpiresAt?: string;
+  inputConsumedAt?: string;
+  inputExpiresAt?: string;
 }
 
 export interface AuditEvent {
@@ -298,7 +300,7 @@ export interface Store {
   configureStorage(policy: StoragePolicy): void;
   maintainStorage(now: Date): Promise<StorageMaintenanceResult>;
   storageUsage(now: Date): Promise<StorageUsage>;
-  acknowledgeResult(invocationId: string, now: Date): Promise<void>;
+  acknowledgeResult(invocationId: string, now: Date, retireInput?: boolean): Promise<boolean>;
   acknowledgeArtifact(artifactId: string, now: Date): Promise<void>;
   withArtifactLock<T>(sha256: string, operation: () => Promise<T>): Promise<T>;
   hasLiveArtifact(sha256: string): Promise<boolean>;

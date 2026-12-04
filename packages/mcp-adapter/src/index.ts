@@ -42,6 +42,7 @@ export interface McpAdapterOptions {
 }
 
 interface AdapterInput {
+  invocationId?: string;
   args: unknown;
   target?: { nodeId: string } | { projectId: string; affinity?: string };
   idempotencyKey?: string;
@@ -274,6 +275,7 @@ export class McpInvocationAdapter {
       }
     }
     const invocation = buildInvocation({
+      ...(input.invocationId ? { invocationId: input.invocationId } : {}),
       context,
       tool,
       args: input.args,

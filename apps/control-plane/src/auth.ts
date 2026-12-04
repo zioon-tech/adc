@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { betterAuth, type BetterAuthPlugin } from "better-auth";
 import { github } from "better-auth/social-providers";
-import { APIError, createAuthEndpoint } from "better-auth/api";
+import { APIError, createAuthEndpoint, getOAuthState } from "better-auth/api";
 import { bearer } from "better-auth/plugins/bearer";
+import { genericOAuth } from "better-auth/plugins/generic-oauth";
 import { deviceAuthorization } from "better-auth/plugins/device-authorization";
 import { getMigrations } from "better-auth/db/migration";
 import {
@@ -34,11 +35,39 @@ export interface AuthenticationOptions {
   github?: { clientId: string; clientSecret: string; redirectURI?: string };
   trustedOrigins?: string[];
   sharedCookieDomain?: string;
+  appName?: string;
+  cookiePrefix?: string;
+  workspaceDirectRedirectUris?: string[];
+  workspaceDirectNavigationQueryKeys?: string[];
+  accountOidc?: { issuer: string; clientId: string; clientSecret?: string; providerId?: string; name?: string };
+  registrationSource?: (callback: unknown) => string;
 }
 
 /** Authentication is identical for managed and self-hosted installations. */
 export function createAuthentication(options: AuthenticationOptions) {
   const origin = new URL(options.baseURL).origin;
+  const appName = options.appName?.trim() || "Agent Device Cloud";
+  const cookiePrefix = options.cookiePrefix || (options.sharedCookieDomain ? "zioon" : "adc");
+  if (appName.length > 100 || /[\x00-\x1f\x7f]/.test(appName)
+    || !/^[a-zA-Z0-9_-]{1,40}$/.test(cookiePrefix)) throw new Error("Invalid authentication branding.");
+  const oidcProviderId = options.accountOidc?.providerId || "account";
+  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(oidcProviderId)) throw new Error("Invalid account OIDC provider ID.");
+  const navigationKeys = options.workspaceDirectNavigationQueryKeys || [];
+  if (navigationKeys.length > 16 || navigationKeys.some(key => !/^[a-zA-Z][a-zA-Z0-9_]{0,63}$/.test(key)))
+    throw new Error("Invalid Workspace callback navigation query keys.");
+  const callbackDestination = (url: URL) => {
+    for (const key of navigationKeys) url.searchParams.delete(key);
+    return url.href;
+  };
+  const directCallbacks = () => new Set((options.workspaceDirectRedirectUris || []).map(value => {
+    const url = new URL(value);
+    if (url.username || url.password || url.hash
+      || (url.protocol !== "https:" && !(url.protocol === "http:"
+        && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))))
+      throw new Error("Workspace direct callbacks require exact HTTPS or loopback URLs.");
+    return callbackDestination(url);
+  }));
+  directCallbacks();
   const oauthClient = new AsyncLocalStorage<string>();
   if (options.secret.length < 32)
     throw new Error("ADC_AUTH_SECRET must be at least 32 characters.");
@@ -51,14 +80,23 @@ export function createAuthentication(options: AuthenticationOptions) {
     );
   }
   const githubProvider = options.github ? github(options.github) : undefined;
+  if (options.accountOidc) {
+    const issuer = new URL(options.accountOidc.issuer);
+    if (!options.accountOidc.clientId || issuer.username || issuer.password || issuer.search || issuer.hash
+      || (issuer.protocol !== "https:" && !(issuer.protocol === "http:"
+        && ["127.0.0.1", "localhost"].includes(issuer.hostname)))) {
+      throw new Error("Account OIDC requires a trusted HTTPS or loopback issuer and client ID.");
+    }
+  }
   const providerOptions: OAuthOptions<Scope[]> = {
     loginPage: "/login",
     consentPage: "/authorize",
-    scopes: ["adc:tools", "offline_access"],
+    scopes: ["adc:tools", "adc:workspace", "offline_access"],
     grantTypes: ["authorization_code", "refresh_token"],
-    resources: [{ identifier: `${origin}/mcp`, allowedScopes: ["adc:tools", "offline_access"] }],
+    resources: [{ identifier: `${origin}/mcp`, allowedScopes: ["adc:tools", "adc:workspace", "offline_access"] }],
     clientRegistrationDefaultResources: [`${origin}/mcp`],
     clientRegistrationDefaultScopes: ["adc:tools", "offline_access"],
+    clientRegistrationAllowedScopes: ["adc:workspace"],
     allowDynamicClientRegistration: options.allowDynamicClientRegistration ?? false,
     allowUnauthenticatedClientRegistration: options.allowDynamicClientRegistration ?? false,
     allowPublicClientPrelogin: true,
@@ -89,7 +127,7 @@ export function createAuthentication(options: AuthenticationOptions) {
     prefix: { opaqueAccessToken: "adc_oat_", refreshToken: "adc_ort_" }
   };
   const auth = betterAuth({
-    appName: "Zioon Account",
+    appName,
     baseURL: origin,
     basePath: "/api/auth",
     secret: options.secret,
@@ -122,9 +160,9 @@ export function createAuthentication(options: AuthenticationOptions) {
             sendResetPassword: async ({ user, url }: { user: { email: string }; url: string }) => {
               await options.sendMail!({
                 to: user.email,
-                subject: "Reset your Zioon account password",
+                subject: `Reset your ${appName} password`,
                 text: [
-                  "Reset your Zioon account password using this link:",
+                  `Reset your ${appName} password using this link:`,
                   url,
                   "",
                   "This link expires in 1 hour.",
@@ -150,9 +188,9 @@ export function createAuthentication(options: AuthenticationOptions) {
             }) => {
               await options.sendMail!({
                 to: user.email,
-                subject: "Verify your Zioon account email",
+                subject: `Verify your ${appName} email`,
                 text: [
-                  "Verify your email to finish creating your Zioon account:",
+                  `Verify your email to finish creating your ${appName} account:`,
                   url,
                   "",
                   "This link expires in 1 hour.",
@@ -163,7 +201,30 @@ export function createAuthentication(options: AuthenticationOptions) {
           }
         : {})
     },
-    user: { modelName: "adc_auth_users" },
+    user: {
+      modelName: "adc_auth_users",
+      additionalFields: {
+        registrationSource: { type: "string", required: false, input: false, returned: false }
+      }
+    },
+    databaseHooks: {
+      user: {
+        create: {
+          before: async (user, context) => {
+            // parseState has already verified OAuth state before the user-create hook.
+            const callback = context?.path.startsWith("/callback/")
+              ? (await getOAuthState())?.callbackURL
+              : context?.body?.callbackURL;
+            return {
+              data: {
+                ...user,
+                registrationSource: options.registrationSource?.(callback) ?? "unknown"
+              }
+            };
+          }
+        }
+      }
+    },
     account: {
       modelName: "adc_auth_accounts",
       encryptOAuthTokens: true,
@@ -202,7 +263,7 @@ export function createAuthentication(options: AuthenticationOptions) {
       // Startup runs the migration validator under a PostgreSQL advisory lock
       // before accepting HTTP traffic; disable the library's racing background check.
       database: { validateSchema: false },
-      cookiePrefix: options.sharedCookieDomain ? "zioon" : "adc",
+      cookiePrefix,
       ...(options.sharedCookieDomain ? {
         crossSubDomainCookies: { enabled: true, domain: options.sharedCookieDomain }
       } : {}),
@@ -213,6 +274,13 @@ export function createAuthentication(options: AuthenticationOptions) {
     },
     disabledPaths: ["/token"],
     plugins: [
+      genericOAuth({ config: options.accountOidc ? [{
+        providerId: oidcProviderId, name: options.accountOidc.name || "Account",
+        discoveryUrl: `${options.accountOidc.issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`,
+        clientId: options.accountOidc.clientId, clientSecret: options.accountOidc.clientSecret,
+        requireIdTokenVerification: true, pkce: true, scopes: ["openid", "profile", "email"],
+        disableProviderLogout: true
+      }] : [] }),
       bearer(),
       deviceAuthorization({
         expiresIn: "10m",
@@ -251,14 +319,16 @@ export function createAuthentication(options: AuthenticationOptions) {
     verifyAdcAccessToken: (input: { body: { token: string } }) => Promise<ActiveAccessTokenPayload>;
   };
   // Read old ADC cookies only for a verified migration on the ADC hostname.
-  const legacyAuth = options.sharedCookieDomain ? betterAuth({
-    ...auth.options,
-    advanced: {
-      ...auth.options.advanced,
-      cookiePrefix: "adc",
-      crossSubDomainCookies: { enabled: false }
-    }
-  }) : null;
+  const legacyAuth = options.sharedCookieDomain
+    ? betterAuth({
+        ...auth.options,
+        advanced: {
+          ...auth.options.advanced,
+          cookiePrefix: "adc",
+          crossSubDomainCookies: { enabled: false }
+        }
+      })
+    : null;
   return {
     auth,
     legacyAuth,
@@ -268,6 +338,9 @@ export function createAuthentication(options: AuthenticationOptions) {
     registrationEnabled: options.registrationEnabled !== false,
     passwordResetEnabled: !!options.sendMail,
     githubEnabled: !!options.github,
+    accountOidcEnabled: !!options.accountOidc,
+    accountOidcProviderId: oidcProviderId,
+    appName,
     requireEmailVerification: options.requireEmailVerification ?? false,
     metadata: oauthProviderAuthServerMetadata({ api: providerApi }),
     verifyAccessToken: (token: string) => providerApi.verifyAdcAccessToken({ body: { token } }),
@@ -338,6 +411,24 @@ export function createAuthentication(options: AuthenticationOptions) {
         statusText: response.statusText,
         headers
       });
+    },
+    async workspaceDirectClient(clientId: string, origins: string[]) {
+      const callbacks = directCallbacks();
+      if (!origins.length || !callbacks.size) return false;
+      const { adapter } = await auth.$context;
+      const client = await adapter.findOne<{ disabled?: boolean; redirectUris?: string[] }>({
+        model: "oauthClient", where: [{ field: "clientId", value: clientId }]
+      });
+      // Trust registered callback destinations, never an app-supplied name or
+      // request Origin. Every callback must return to the first-party app.
+      return !!client && !client.disabled && !!client.redirectUris?.length
+        && client.redirectUris.every(value => {
+          try {
+            const url = new URL(value);
+            return origins.includes(url.origin) && !url.username && !url.password && !url.hash
+              && callbacks.has(callbackDestination(url));
+          } catch { return false; }
+        });
     },
     async revokeOAuthTokens(userId: string, clientId: string) {
       const { adapter } = await auth.$context;

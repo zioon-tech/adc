@@ -41,8 +41,8 @@ try {
         dependencies: { zod: dependency.version },
         bundledDependencies: ["zod"],
         exports: Object.fromEntries(
-          [".", "./node"].map((entry) => {
-            const name = entry === "." ? "index" : "node";
+          [".", "./node", "./workspace"].map((entry) => {
+            const name = entry === "." ? "index" : entry.slice(2);
             return [entry, { types: `./dist/${name}.d.ts`, import: `./dist/${name}.js` }];
           })
         ),

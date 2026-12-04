@@ -1,7 +1,7 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/node.ts"],
+  entry: ["src/index.ts", "src/node.ts", "src/workspace.ts"],
   format: ["esm"],
   dts: true,
   noExternal: ["@adc/protocol", "zod"],

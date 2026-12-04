@@ -1,9 +1,14 @@
 import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { createAccountProvider, registerAccountRoutes } from "./zioon-provider.mjs";
+import { registerZioonAdminDirectory } from "./zioon-admin-directory.mjs";
 
 export async function registerZioonAccounts(app, access, { consoleDirectory } = {}) {
   if (!process.env.ZIOON_ACCOUNT_ISSUER) return;
+  await registerZioonAdminDirectory(app, {
+    pool: access.identity.pool, issuer: process.env.ZIOON_ACCOUNT_ISSUER,
+    tokenFile: process.env.ZIOON_ADMIN_DIRECTORY_TOKEN_FILE
+  });
   const nativeAuth = access.accountAuthentication || access.authentication;
   const authority = nativeAuth.origin;
   const allowedOrigins = new Set([authority, access.origin,

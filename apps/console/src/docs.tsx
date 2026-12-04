@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { windowsInstallCommand } from "../../../packages/client/src/install-command.ts";
 import {
   ArrowRight,
   BookOpen,
@@ -30,6 +31,7 @@ import { CodeBlock, PageIntro, Section, docsOrigin, useDocCopy } from "./docs-co
 import { CollaborationDocs } from "./collaboration-docs.tsx";
 import { isConsoleToolVisible } from "./file-transfer-visibility.ts";
 import { NodePlatforms, PlatformTestingNotice } from "./platform-support.tsx";
+import { publicDownloadBase } from "./downloads.ts";
 
 type Text = [string, string];
 
@@ -573,7 +575,7 @@ function Quickstart() {
               )}
             </p>
             <CodeBlock label="macOS / Linux">
-              {`curl -fsSL ${origin}/install.sh | sh -s -- \\
+              {`curl -fsSL ${publicDownloadBase(origin)}/node/install.sh | sh -s -- \\
   --url ${origin} --code 'PAIRING_CODE'`}
             </CodeBlock>
             <Success>
@@ -934,7 +936,7 @@ function Integrations() {
           )}{" "}
           <a
             className="docs-text-link"
-            href={`${origin}/downloads/skills/agent-device-cloud.zip`}
+            href={`${publicDownloadBase(origin)}/skills/agent-device-cloud.zip`}
             download
           >
             {copy("Download Skill ZIP", "下载 Skill ZIP")}
@@ -992,13 +994,10 @@ adc invoke file.read --args '{"path":"/Users/me/work/README.md"}' --wait --json`
   );
 }
 
-export const windowsInstallExample = [
-  "[Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12",
-  "$p=Join-Path $env:TEMP 'adc-install.ps1'",
-  "Invoke-WebRequest -UseBasicParsing -Uri 'https://devices.example.com/install.ps1' -OutFile $p",
-  '& "$env:SystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File $p `',
-  "  -Url 'https://devices.example.com' -Code 'PAIRING_CODE'"
-].join("\n");
+export const windowsInstallExample = windowsInstallCommand(
+  "https://devices.example.com/install.ps1",
+  { url: "https://devices.example.com", code: "PAIRING_CODE" }
+);
 
 function ManageDevices() {
   const copy = useDocCopy();
@@ -1866,7 +1865,7 @@ adc-node uninstall`
           )}
         </p>
         <CodeBlock label="macOS / Linux">
-          {`curl -fsSL ${origin}/install.sh | sh -s -- --cli-only
+          {`curl -fsSL ${publicDownloadBase(origin)}/node/install.sh | sh -s -- --cli-only
 adc --version`}
         </CodeBlock>
         <p>

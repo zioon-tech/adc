@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { AdcClient, type InvocationContext } from "@adc/client";
+import { AdcClient, type InvocationContext, type InvocationOutput } from "@adc/client";
 import { McpInvocationAdapter, projectToolDefinitions } from "@adc/mcp-adapter";
 import { ResultSchema, type InvocationResult, type ToolId } from "@adc/protocol";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
@@ -30,6 +30,8 @@ export interface Device {
 }
 
 export interface Discovery {
+  /** Account verified by this discovery request, never a cached login. */
+  accountId?: string;
   devices: Device[];
   tools: Tool[];
 }
@@ -42,6 +44,8 @@ function projectDevices(devices: Device[]): Device[] {
 }
 
 export interface InvokeInput {
+  /** Trusted integration correlation, deliberately absent from model tool schemas. */
+  invocationId?: string;
   tool: string;
   args: Record<string, unknown>;
   nodeId?: string;
@@ -49,6 +53,7 @@ export interface InvokeInput {
   intent?: string;
   controlSessionId?: string;
   waitMs?: number;
+  executionTimeoutMs?: number;
 }
 
 export interface HarnessTransport {
@@ -61,6 +66,15 @@ export interface HarnessTransport {
     signal?: AbortSignal
   ): Promise<InvocationResult>;
   dispose(): void;
+  outputProtocol?(signal?: AbortSignal): Promise<boolean>;
+  output?(invocationId: string, signal?: AbortSignal): AsyncIterable<InvocationOutput>;
+  consumed?(
+    invocationId: string,
+    signal?: AbortSignal
+  ): Promise<{
+    accepted: boolean;
+    inputRetirementAccepted?: boolean;
+  }>;
 }
 
 export function projectResult(result: InvocationResult, origin = ADC_ORIGIN) {
@@ -142,10 +156,22 @@ export function createSdkTransport(
   }
   return {
     origin,
+    consumed(invocationId, signal) {
+      return clientFor(signal).acknowledgeResult(invocationId, { retireInput: true });
+    },
+    outputProtocol: signal => clientFor(signal).outputProtocol(signal),
+    output(invocationId, signal) {
+      const combined = AbortSignal.any([lifecycle.signal, ...(signal ? [signal] : [])]);
+      const client = new AdcClient(origin, token, (url, init) => fetcher(url, {
+        ...init, signal: AbortSignal.any([combined, ...(init?.signal ? [init.signal] : [])]), redirect: "error"
+      }));
+      return client.invocationOutput(invocationId, combined);
+    },
     async status(signal) {
       const me = await clientFor(signal).me();
       if (me.kind !== "agent") throw new Error("A scoped ADC connection is required.");
       return { connected: true, origin, access: me.grant.name, accountId: me.context.accountId,
+        ...(me.accountName ? { accountName: me.accountName } : {}),
         devices: me.context.nodes, collaborationGuidance: COLLABORATION_GUIDANCE };
     },
     async discover(signal) {
@@ -159,6 +185,7 @@ export function createSdkTransport(
       );
       if (result.status !== "succeeded") throw new Error("ADC device discovery is unavailable.");
       return {
+        accountId: current.accountId,
         devices: projectDevices((result.output as { nodes: Device[] }).nodes),
         tools: projectToolDefinitions({ context: current })
       };
@@ -169,11 +196,13 @@ export function createSdkTransport(
         input.tool as ToolId,
         {
           args: input.args,
+          ...(input.invocationId ? { invocationId: input.invocationId } : {}),
           ...(input.nodeId ? { target: { nodeId: input.nodeId } } : {}),
           ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
           ...(input.intent !== undefined ? { intent: input.intent } : {}),
           ...(input.controlSessionId !== undefined ? { controlSessionId: input.controlSessionId } : {}),
           waitMs: input.waitMs ?? 4000
+          , ...(input.executionTimeoutMs ? { executionTimeoutMs: input.executionTimeoutMs } : {})
         },
         undefined,
         signal

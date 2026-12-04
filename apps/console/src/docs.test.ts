@@ -83,9 +83,10 @@ describe("documentation navigation", () => {
     }
   });
 
-  it("renders a valid PowerShell line continuation in the Windows install example", () => {
-    expect(windowsInstallExample).toContain("-File $p `\n  -Url");
-    expect(windowsInstallExample).not.toContain("-File $p \\`");
+  it("documents the same current-shell PowerShell installer as the product", () => {
+    expect(windowsInstallExample).toContain("[scriptblock]::Create");
+    expect(windowsInstallExample).toContain("-Url 'https://devices.example.com' -Code 'PAIRING_CODE'");
+    expect(windowsInstallExample).not.toContain("powershell.exe");
   });
 
   it.each(["en", "zh-CN"] as const)("publishes current service docs in %s", (locale) => {
@@ -134,7 +135,7 @@ describe("documentation navigation", () => {
       expect(html).toContain(
         "npx skills@latest add __ADC_PUBLIC_ORIGIN__ --skill agent-device-cloud"
       );
-      expect(html).toContain("/downloads/skills/agent-device-cloud.zip");
+      expect(html).toContain("__ADC_DOWNLOAD_BASE__/skills/agent-device-cloud.zip");
       expect(html).toContain(locale === "en" ? "Help me get started with ADC" : "帮我开始使用 ADC");
       expect(html).toContain("--global");
       expect(html).toContain("references/");
@@ -146,9 +147,9 @@ describe("documentation navigation", () => {
     (locale) => {
       const html = renderDocs("/docs/integrations", locale);
       expect(html).toContain('id="plugins"');
-      expect(html).toContain("/downloads/plugins/agent-device-cloud-marketplace.zip");
-      expect(html).toContain("/downloads/plugins/agent-device-cloud-zion.zip");
-      expect(html).toContain("/downloads/plugins/index.json");
+      expect(html).toContain("__ADC_DOWNLOAD_BASE__/plugins/agent-device-cloud-marketplace.zip");
+      expect(html).toContain("__ADC_DOWNLOAD_BASE__/plugins/agent-device-cloud-zion.zip");
+      expect(html).toContain("__ADC_DOWNLOAD_BASE__/plugins/index.json");
       for (const host of [
         "Claude Code",
         "Codex",

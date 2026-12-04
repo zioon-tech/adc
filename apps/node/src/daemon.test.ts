@@ -178,9 +178,9 @@ describe("NodeDaemon access reload", () => {
   });
 
   it("continues refreshing Providers when local configuration is unchanged", async () => {
-    const updateProviders = vi.fn().mockResolvedValue(undefined);
+    const updateProviders = vi.fn();
     const providers = {
-      update: updateProviders,
+      schedule: updateProviders,
       capabilities: vi.fn().mockReturnValue([]),
       execute: vi.fn(),
       close: vi.fn().mockResolvedValue(undefined)

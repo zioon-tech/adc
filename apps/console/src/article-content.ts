@@ -197,7 +197,7 @@ printf 'ADC device read verified\\n' > "$HOME/adc-demo/README.txt"`
             "把本地访问模式设为指定目录，并以只读方式添加测试目录。查看状态与目录列表，记录返回的 nodeId 和根目录 ID；如果目录已经在列表中，则复用已有 ID。本阶段成功意味着 Connector 在线并开放了目标目录，尚不代表 Agent 已获得授权。"
           )
         ],
-        code: `curl -fsSL https://adc.zioon.tech/downloads/node/install.sh | sh -s -- \\
+        code: `curl -fsSL https://downloads.zioon.tech/adc/node/install.sh | sh -s -- \\
   --url https://adc.zioon.tech --code 'PAIRING_CODE'
 adc-node access selected
 adc-node roots add "$HOME/adc-demo" --label Demo --read-only
@@ -218,7 +218,7 @@ adc-node roots list`,
             "把 NODE_ID 与 ROOT_ID 替换成上一步取得的标识。显式工具列表只允许读取与跟踪任务，不包含写入或命令执行工具。也可以在控制台的 Agent 授权表单中做同样选择。本地目录同样保持只读，两侧都不能扩大对方的限制。"
           )
         ],
-        code: `curl -fsSL https://adc.zioon.tech/downloads/node/install.sh | sh -s -- --cli-only
+        code: `curl -fsSL https://downloads.zioon.tech/adc/node/install.sh | sh -s -- --cli-only
 adc login --url https://adc.zioon.tech
 adc access create --name first-agent --devices NODE_ID --folders ROOT_ID \\
   --tools device.list,device.status,file.list,file.read,file.search,task.status,task.wait \\

@@ -102,7 +102,7 @@ describe("public site metadata", () => {
       (entry) => entry.path === "/guides/first-device-to-first-tool-call"
     );
     expect(guide!.sections.find((section) => section.id === "pair")?.code).toContain(
-      "/downloads/node/install.sh"
+      "https://downloads.zioon.tech/adc/node/install.sh"
     );
   });
 });

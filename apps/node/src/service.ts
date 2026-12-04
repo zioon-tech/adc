@@ -1,11 +1,13 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { configPath, loadConfig } from "./config.ts";
+import { backgroundGuidance, readRuntimeStatus } from "./run-feedback.ts";
 
 const exec = promisify(execFile);
 const installDirectory = process.env.ADC_INSTALL_DIR;
@@ -36,6 +38,9 @@ const serviceFile = resolve(
       : unit
 );
 const windowsRunner = resolve(serviceDirectory, `${suffix}.cmd`);
+const windowsHost = resolve(serviceDirectory, `${suffix}.exe`);
+const windowsHostConfig = resolve(serviceDirectory, `${suffix}.json`);
+const runtimeStatusFile = resolve(serviceDirectory, `${suffix}.status.json`);
 const domain = process.platform === "darwin" ? `gui/${process.getuid!()}` : "";
 /**
  * Windows PowerShell lives under %SystemRoot%\System32\WindowsPowerShell\v1.0,
@@ -71,10 +76,6 @@ function systemdString(value: string): string {
     .replaceAll("%", "%%")
     .replaceAll("\n", "\\n")
     .replaceAll("\r", "\\r")}"`;
-}
-
-function cmdString(value: string): string {
-  return `"${value.replaceAll("%", "%%")}"`;
 }
 
 function powershellLiteral(value: string): string {
@@ -142,7 +143,7 @@ async function windowsTaskState(): Promise<string> {
   return result.stdout.trim();
 }
 
-export function windowsTaskDefinition(runner: string, userId: string): string {
+export function windowsTaskDefinition(runner: string, userId: string, argumentsValue?: string): string {
   return `<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo><Description>Agent Device Cloud device connector</Description></RegistrationInfo>
@@ -176,6 +177,7 @@ export function windowsTaskDefinition(runner: string, userId: string): string {
   <Actions Context="Author">
     <Exec>
       <Command>${xml(runner)}</Command>
+      ${argumentsValue ? `<Arguments>${xml(argumentsValue)}</Arguments>` : ""}
       <WorkingDirectory>${xml(dirname(runner))}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -219,6 +221,8 @@ export async function serviceStatus() {
     configPath,
     serviceFile,
     logDirectory,
+    ...(process.platform === "win32" && running
+      ? { connection: readRuntimeStatus(runtimeStatusFile)?.phase ?? "unknown" } : {}),
     ...(detail && !running ? { detail } : {})
   };
 }
@@ -242,14 +246,35 @@ export async function stopService(): Promise<void> {
       "-NoProfile",
       "-NonInteractive",
       "-Command",
-      `Stop-ScheduledTask -TaskName ${powershellLiteral(taskName)} -ErrorAction SilentlyContinue`
+      [
+        // Capture the legacy .cmd tree before Task Scheduler removes its parent.
+        `$legacy=@(Get-CimInstance Win32_Process -Filter "Name='cmd.exe'" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains(${powershellLiteral(windowsRunner)}) })`,
+        `Stop-ScheduledTask -TaskName ${powershellLiteral(taskName)} -ErrorAction Stop`,
+        "foreach($process in $legacy){ & \"$env:SystemRoot\\System32\\taskkill.exe\" /PID $process.ProcessId /T /F 2>$null | Out-Null }",
+        `$deadline=[DateTime]::UtcNow.AddSeconds(10); while((Get-ScheduledTask -TaskName ${powershellLiteral(taskName)} -ErrorAction Stop).State -eq 'Running'){if([DateTime]::UtcNow -ge $deadline){throw 'Timed out stopping background task'}; Start-Sleep -Milliseconds 100}`
+      ].join("; ")
     ]);
+    const deadline = performance.now() + 10_000;
+    while (readRuntimeStatus(runtimeStatusFile)) {
+      if (performance.now() >= deadline)
+        throw new Error("Background process did not stop. Run adc-node logs to inspect it.");
+      await delay(100);
+    }
+    await rm(runtimeStatusFile, { force: true });
     return;
   }
   if (!existsSync(serviceFile)) return;
   if (process.platform === "darwin") {
     if (!(await launchdLoaded())) return;
     await command("launchctl", ["bootout", `${domain}/${label}`]);
+    // bootout can return while launchd is still terminating the old job.
+    // Do not let installation kickstart that entry while its removal is pending.
+    const deadline = performance.now() + 35_000;
+    while (await launchdLoaded()) {
+      if (performance.now() >= deadline)
+        throw new Error("Timed out waiting for launchd to remove the stopped service.");
+      await delay(100);
+    }
   } else if (process.platform === "linux") {
     await command("systemctl", ["--user", "stop", unit]);
   }
@@ -259,7 +284,21 @@ export async function startService(): Promise<void> {
   if (process.platform === "win32") {
     if (!(await windowsTaskRegistered()))
       throw new Error("Background task is not installed. Run adc-node setup first.");
+    // Upgrade a previously registered terminal-based task when the owner uses
+    // start/restart after installing a newer package.
+    const definition = await readFile(serviceFile, "utf16le").catch(() => "");
+    if (!definition.includes(xml(windowsHost)) || !existsSync(windowsHost)) {
+      await installService(false);
+      return;
+    }
     await command("schtasks.exe", ["/Run", "/TN", taskName]);
+    const deadline = performance.now() + 10_000;
+    while (!readRuntimeStatus(runtimeStatusFile)) {
+      if (performance.now() >= deadline) {
+        throw new Error(`Background startup was not confirmed (${await windowsTaskState()}). Run adc-node logs to see the cause.`);
+      }
+      await delay(100);
+    }
     return;
   }
   if (!existsSync(serviceFile))
@@ -280,7 +319,33 @@ export async function startService(): Promise<void> {
   }
 }
 
-export async function installService(): Promise<void> {
+export async function restartService(): Promise<void> {
+  if (process.platform === "darwin") {
+    if (!(await launchdLoaded())) {
+      await startService();
+      return;
+    }
+    try {
+      // Restart the loaded job atomically. bootout followed by bootstrap can
+      // race with launchd removing the old entry and leave no running service.
+      await command("launchctl", ["kickstart", "-k", `${domain}/${label}`]);
+    } catch (error) {
+      if (!/Could not find service/i.test((error as Error).message)) throw error;
+      await startService();
+    }
+    return;
+  }
+  if (process.platform === "linux") {
+    if (!existsSync(serviceFile))
+      throw new Error("Service is not installed. Run adc-node setup first.");
+    await command("systemctl", ["--user", "restart", unit]);
+    return;
+  }
+  await stopService();
+  await startService();
+}
+
+export async function installService(announce = true): Promise<void> {
   const paths = installedPaths();
   await loadConfig();
   await mkdir(serviceDirectory, { recursive: true, mode: 0o700 });
@@ -297,17 +362,22 @@ export async function installService(): Promise<void> {
         "[Security.Principal.WindowsIdentity]::GetCurrent().User.Value"
       ])
     ).stdout.trim();
-    await writeFile(
-      windowsRunner,
-      `@echo off\r\n"%SystemRoot%\\System32\\chcp.com" 65001 >nul 2>&1\r\ncall ${cmdString(launcher)} run >> ${cmdString(resolve(logDirectory, "node.log"))} 2>&1\r\n`,
-      "utf8"
-    );
+    const release = process.env.ADC_RELEASE;
+    if (!release || !/^[a-zA-Z0-9._-]+$/.test(release) || release === "." || release === "..")
+      throw new Error("Use the installed adc-node launcher to install the background task.");
+    await copyFile(resolve(paths.install, "releases", release, "runtime/bin/adc-node-background.exe"), windowsHost);
+    await writeFile(windowsHostConfig, JSON.stringify({
+      installDirectory: paths.install, binDirectory: paths.bin,
+      serviceDirectory, configPath, logPath: resolve(logDirectory, "node.log"),
+      statusPath: runtimeStatusFile
+    }), { mode: 0o600 });
     await writeFile(
       serviceFile,
-      "\ufeff" + windowsTaskDefinition(windowsRunner, userId),
+      "\ufeff" + windowsTaskDefinition(windowsHost, userId, `"${windowsHostConfig}"`),
       "utf16le"
     );
     await command("schtasks.exe", ["/Create", "/TN", taskName, "/XML", serviceFile, "/F"]);
+    await rm(windowsRunner, { force: true });
   } else {
     const environment: Record<string, string> = {
       PATH: `${paths.bin}:${process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin"}`,
@@ -386,7 +456,15 @@ WantedBy=default.target
         "Background service starts at login. To keep it across logout, ask your administrator to enable loginctl enable-linger for your user."
       );
   }
-  console.log("Background service started. Use adc-node status and adc-node logs to inspect it.");
+  if (announce) await showBackgroundStarted();
+}
+
+export async function showBackgroundStarted(): Promise<void> {
+  if (process.platform === "win32") {
+    console.log(backgroundGuidance(readRuntimeStatus(runtimeStatusFile)?.phase === "connected"));
+  } else {
+    console.log("后台服务已启动，可以关闭终端窗口。\n查看状态：adc-node status    查看日志：adc-node logs\n停止后台：adc-node stop      重启后台：adc-node restart");
+  }
 }
 
 export async function showLogs(): Promise<void> {
@@ -416,6 +494,8 @@ export async function uninstall(): Promise<void> {
       await command("schtasks.exe", ["/Delete", "/TN", taskName, "/F"]);
     await rm(serviceFile, { force: true });
     await rm(windowsRunner, { force: true });
+    await rm(windowsHost, { force: true });
+    await rm(windowsHostConfig, { force: true });
     if (existsSync(resolve(paths.install, ".adc-managed-user-path"))) {
       await command(powershellExecutable, [
         "-NoLogo",

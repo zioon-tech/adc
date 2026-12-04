@@ -96,7 +96,9 @@ function dispatchFromRow(row: QueryResultRow): DispatchRecord {
     updatedAt: iso(row.updated_at),
     ...(row.details_retired_at ? { detailsRetiredAt: iso(row.details_retired_at) } : {}),
     ...(row.summary_retired_at ? { summaryRetiredAt: iso(row.summary_retired_at) } : {}),
-    ...(row.result_expires_at ? { resultExpiresAt: iso(row.result_expires_at) } : {})
+    ...(row.result_expires_at ? { resultExpiresAt: iso(row.result_expires_at) } : {}),
+    ...(row.input_consumed_at ? { inputConsumedAt: iso(row.input_consumed_at) } : {}),
+    ...(row.input_expires_at ? { inputExpiresAt: iso(row.input_expires_at) } : {})
   };
 }
 
@@ -221,9 +223,28 @@ export class PostgresStore implements Store {
   storageUsage(now: Date) {
     return postgresStorageUsage(this.pool, now, this.retention);
   }
-  async acknowledgeResult(invocationId: string, now: Date): Promise<void> {
-    await this.pool.query(
-      `UPDATE adc_dispatches SET result_consumed_at = COALESCE(result_consumed_at, $2),
+  async acknowledgeResult(invocationId: string, now: Date, retireInput = false): Promise<boolean> {
+    return transaction(this.pool, async (client) => {
+      // Serialize with maintenance, including acknowledgements after output retirement.
+      await storageLock(client);
+      const input = retireInput
+        ? await client.query(
+            `UPDATE adc_dispatches SET input_consumed_at = COALESCE(input_consumed_at, $2),
+       input_expires_at = LEAST(input_expires_at,
+         updated_at + $4 * interval '1 millisecond',
+         COALESCE(input_consumed_at, $2) + $3 * interval '1 millisecond')
+       WHERE invocation_id = $1 AND status IN ('succeeded', 'failed', 'denied', 'cancelled')
+       RETURNING invocation_id`,
+            [
+              invocationId,
+              now.toISOString(),
+              this.retention.deliveryGraceMs,
+              this.retention.detailTtlMs
+            ]
+          )
+        : undefined;
+      await client.query(
+        `UPDATE adc_dispatches SET result_consumed_at = COALESCE(result_consumed_at, $2),
        result_bytes = CASE WHEN result_initialized THEN result_bytes
          ELSE COALESCE(octet_length((result->'output')::text), 0) END,
        result_sha256 = COALESCE(result_sha256,
@@ -236,15 +257,17 @@ export class PostgresStore implements Store {
          $2::timestamptz + $3 * interval '1 millisecond')
        WHERE invocation_id = $1 AND result_retired_at IS NULL
        AND status IN ('succeeded', 'failed', 'denied', 'cancelled', 'unknown_outcome')`,
-      [
-        invocationId,
-        now.toISOString(),
-        this.retention.deliveryGraceMs,
-        this.retention.maxMetadataBytes,
-        this.retention.temporaryTtlMs,
-        this.retention.detailTtlMs
-      ]
-    );
+        [
+          invocationId,
+          now.toISOString(),
+          this.retention.deliveryGraceMs,
+          this.retention.maxMetadataBytes,
+          this.retention.temporaryTtlMs,
+          this.retention.detailTtlMs
+        ]
+      );
+      return !!input?.rowCount;
+    });
   }
   async acknowledgeArtifact(artifactId: string, now: Date): Promise<void> {
     await this.pool.query(

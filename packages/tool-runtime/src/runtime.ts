@@ -45,6 +45,7 @@ import {
 } from "./path-security.ts";
 import { normalizeShellOutput, shellInvocation, terminateProcessTree } from "./process.ts";
 import { ReceiptLedger } from "./receipt-ledger.ts";
+import { boundedSearch } from "./bounded-search.ts";
 
 export interface CommandTemplate {
   projectId?: string | undefined;
@@ -79,7 +80,9 @@ interface Execution {
 export type ExternalToolExecutor = (
   tool: string,
   args: Record<string, unknown>,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  invocation?: Invocation,
+  roots?: LocalRoot[]
 ) => Promise<Execution>;
 
 const dangerousCommandPatterns: Array<[RegExp, string]> = [
@@ -472,7 +475,7 @@ export class ToolRuntime {
       case "file.read":
         return this.readFile(args);
       case "file.search":
-        return this.searchFiles(args);
+        return this.searchFiles(args, signal);
       case "file.write":
         return this.mutate(args, () => this.writeFile(args), signal);
       case "file.edit":
@@ -510,7 +513,7 @@ export class ToolRuntime {
         );
       default:
         if (!isBuiltinTool(invocation.tool) && this.options.externalExecutor) {
-          return this.options.externalExecutor(invocation.tool, args, signal);
+          return this.options.externalExecutor(invocation.tool, args, signal, invocation, [...this.roots.values()]);
         }
         throw new ProtocolError(
           ErrorCodes.INVALID_REQUEST,
@@ -525,75 +528,96 @@ export class ToolRuntime {
     const directory = await resolveResourcePath(root, args.path, "read");
     const pattern = args.glob ?? "**/*";
     assertSafeGlob(pattern);
-    const entries = await fg(pattern, {
+    const stream = fg.stream(pattern, {
       cwd: directory,
       dot: this.fullTrust,
       followSymbolicLinks: false,
       onlyFiles: false,
       markDirectories: true,
-      unique: true
+      unique: true,
+      ...(args.maxDepth ? { deep: args.maxDepth } : {})
     });
+    const entries: string[] = [];
+    try {
+      for await (const entry of stream) {
+        entries.push(String(entry));
+        if (entries.length > args.maxEntries) break;
+      }
+    } finally { (stream as import("node:stream").Readable).destroy(); }
     const safeEntries: string[] = [];
+    const metadata: Array<Record<string, unknown>> = [];
     for (const entry of entries.sort()) {
       if (safeEntries.length >= args.maxEntries) break;
       const resourcePath = [args.path, entry.replace(/\/$/, "")].filter(Boolean).join("/");
       try {
-        await resolveResourcePath(root, resourcePath, "read");
+        const path = await resolveResourcePath(root, resourcePath, "read");
         safeEntries.push(entry);
+        if (args.metadata) {
+          const info = await stat(path);
+          metadata.push({ path: entry, type: info.isDirectory() ? "directory" : "file", size: info.size, modifiedAt: info.mtime.toISOString() });
+        }
       } catch {
         // Symlinks and protected paths are intentionally invisible to callers.
       }
     }
     return {
-      output: { entries: safeEntries, truncated: entries.length > safeEntries.length },
+      output: { entries: safeEntries, ...(args.metadata ? { metadata } : {}), truncated: entries.length > safeEntries.length },
       artifactRefs: [],
       succeeded: true
     };
   }
 
   private async readFile(args: Record<string, any>): Promise<Execution> {
-    const content = this.redactOutput(
-      await readResourceFile(this.root(args.rootId), args.path, args.maxBytes)
-    );
+    const raw = await readResourceFile(this.root(args.rootId), args.path, args.maxBytes);
+    const lines = raw.split(/\r?\n/);
+    const start = args.offsetLines ?? 0;
+    const end = args.limitLines === undefined ? lines.length : start + args.limitLines;
+    const content = this.redactOutput(lines.slice(start, end).join("\n"));
     return {
-      output: { content, bytes: Buffer.byteLength(content) },
+      output: { content, bytes: Buffer.byteLength(content), contentHash: sha256(raw),
+        offsetLines: start, totalLines: lines.length, truncated: end < lines.length },
       artifactRefs: [],
       succeeded: true
     };
   }
 
-  private async searchFiles(args: Record<string, any>): Promise<Execution> {
+  private async searchFiles(args: Record<string, any>, signal?: AbortSignal): Promise<Execution> {
     const root = this.root(args.rootId);
     const directory = await resolveResourcePath(root, args.path, "read");
-    const pattern = args.glob ?? "**/*";
-    assertSafeGlob(pattern);
-    const files = await fg(pattern, {
+    const patterns = args.globs?.length ? args.globs : [args.glob ?? "**/*"];
+    for (const pattern of patterns) assertSafeGlob(pattern);
+    const stream = fg.stream(patterns, {
       cwd: directory,
       dot: this.fullTrust,
       onlyFiles: true,
       followSymbolicLinks: false,
       unique: true
     });
-    const matches: Array<{ path: string; line: number; text: string }> = [];
-    for (const file of files.sort()) {
-      if (matches.length >= args.maxMatches) break;
+    const files: string[] = [];
+    try { for await (const file of stream) { files.push(String(file)); if (files.length >= 5001) break; } }
+    finally { (stream as import("node:stream").Readable).destroy(); }
+    const inputs: Array<{ path: string; content: string }> = [];
+    let bytes = 0, skipped = 0;
+    const deadline = Date.now() + 5000;
+    for (const file of files.slice(0, 5000).sort()) {
+      if (signal?.aborted) throw new ProtocolError(ErrorCodes.CANCELLED, "file search cancelled", false);
+      if (bytes >= 16 * 1024 * 1024 || Date.now() > deadline) { skipped++; break; }
       const resourcePath = [args.path, file].filter(Boolean).join("/");
       let content: string;
       try {
         content = await readResourceFile(root, resourcePath, 2 * 1024 * 1024);
       } catch {
+        skipped++;
         continue;
       }
       if (content.includes("\0")) continue;
-      for (const [index, line] of content.split(/\r?\n/).entries()) {
-        if (line.includes(args.query)) {
-          matches.push({ path: file, line: index + 1, text: this.redactOutput(line) });
-          if (matches.length >= args.maxMatches) break;
-        }
-      }
+      bytes += Buffer.byteLength(content);
+      inputs.push({ path: file, content: this.redactOutput(content) });
     }
+    const matches = await boundedSearch(inputs, args, 2500, signal);
     return {
-      output: { matches, truncated: matches.length >= args.maxMatches },
+      output: { matches, skippedFiles: skipped, scannedFiles: inputs.length,
+        truncated: skipped > 0 || files.length > 5000 || Boolean((matches as any).truncated) },
       artifactRefs: [],
       succeeded: true
     };
@@ -653,6 +677,10 @@ export class ToolRuntime {
         parent.dev !== currentParent.dev
       ) {
         throw new ProtocolError(ErrorCodes.CONFLICT, "resource parent changed during write", true);
+      }
+      if (args.expectedHash !== undefined && args.expectedHash !== sha256(
+        await readResourceFile(root, args.path, 10 * 1024 * 1024))) {
+        throw new ProtocolError(ErrorCodes.CONFLICT, "resource version changed", false);
       }
       if (
         expected !== undefined &&

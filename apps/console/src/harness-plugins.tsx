@@ -2,6 +2,7 @@ import { useId, useState } from "react";
 import { ChevronDown, Download } from "lucide-react";
 import { CodeBlock } from "./docs-code.tsx";
 import { useI18n } from "./i18n.tsx";
+import { publicDownloadBase } from "./downloads.ts";
 
 export const pluginHosts = [
   { id: "zion", name: "Zion" },
@@ -32,7 +33,7 @@ export function PluginInstallation({ host, origin }: { host: PluginHost; origin:
     droid:
       "droid plugin marketplace add /absolute/path/adc-plugins\ndroid plugin install agent-device-cloud@adc-plugins",
     pi: "pi install /absolute/path/adc-pi",
-    cline: `cline plugin install ${origin}/downloads/plugins/agent-device-cloud-cline.mjs`,
+    cline: `cline plugin install ${publicDownloadBase(origin)}/plugins/agent-device-cloud-cline.mjs`,
     opencode:
       "mkdir -p .opencode/plugins\ncp /absolute/path/adc-opencode/index.mjs .opencode/plugins/agent-device-cloud.js",
     copilot: JSON.stringify(
@@ -145,7 +146,7 @@ export function PluginInstallation({ host, origin }: { host: PluginHost; origin:
             {host !== "cline" ? (
               <a
                 className="primary plugin-download"
-                href={`${origin}/downloads/plugins/agent-device-cloud-${marketplace ? "marketplace" : host}.zip`}
+                href={`${publicDownloadBase(origin)}/plugins/agent-device-cloud-${marketplace ? "marketplace" : host}.zip`}
                 download
               >
                 <Download size={15} />
@@ -219,7 +220,7 @@ export function PluginInstallation({ host, origin }: { host: PluginHost; origin:
         </p>
         <a
           className="docs-text-link"
-          href={`${origin}/downloads/plugins/agent-device-cloud-${host}.zip`}
+          href={`${publicDownloadBase(origin)}/plugins/agent-device-cloud-${host}.zip`}
           download
         >
           {copy(
@@ -272,10 +273,10 @@ export function HarnessPlugins({ origin }: { origin: string }) {
         </div>
       </div>
       <nav className="plugin-resources" aria-label={copy("Plugin resources", "插件资源")}>
-        <a href={`${origin}/downloads/plugins/agent-device-cloud-marketplace.zip`} download>
+        <a href={`${publicDownloadBase(origin)}/plugins/agent-device-cloud-marketplace.zip`} download>
           {copy("All plugin packages", "全部插件包")}
         </a>
-        <a href={`${origin}/downloads/plugins/index.json`}>
+        <a href={`${publicDownloadBase(origin)}/plugins/index.json`}>
           {copy("Versions and SHA-256", "版本与 SHA-256")}
         </a>
         <a href="#skill">{copy("Install as a Skill", "通过 Skill 安装")}</a>

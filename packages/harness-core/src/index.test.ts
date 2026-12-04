@@ -178,6 +178,33 @@ describe("harness execution boundaries", () => {
     expect(projected).toMatchObject({ nextAction: expect.stringContaining("do not submit") });
   });
 
+  it("returns the scoped discovery account and rereads authority for a later dispatch", async () => {
+    let accountId = "acct_example";
+    const requests: string[] = [];
+    const dispatched: Invocation[] = [];
+    const fetcher = (async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(url)).pathname;
+      requests.push(path);
+      if (path === "/api/v1/me") return Response.json({
+        kind: "agent", context: { ...context, accountId, allowedTools: [...context.allowedTools!, "device.list"] },
+        grant: { allowedTools: [...context.allowedTools!, "device.list"], name: "Scoped connection" }
+      });
+      const body = JSON.parse(String(init?.body));
+      dispatched.push(body);
+      return Response.json({ schemaVersion: "0.1", invocationId: body.invocationId,
+        attemptId: body.attemptId, status: "succeeded",
+        output: body.tool === "device.list" ? { nodes: discovery.devices } : { complete: true } });
+    }) as typeof fetch;
+    const transport = createSdkTransport("https://adc.example", "scoped-fixture-token", fetcher);
+    expect((await transport.discover()).accountId).toBe("acct_example");
+    expect(requests.filter(path => path === "/api/v1/me")).toHaveLength(1);
+    accountId = "acct_changed";
+    await transport.invoke({ ...read, args: { rootId: "root_example", path: "test.txt" }, nodeId: "node_example" });
+    expect(requests.filter(path => path === "/api/v1/me")).toHaveLength(2);
+    expect(dispatched.at(-1)?.accountId).toBe("acct_changed");
+    transport.dispose();
+  });
+
   it("uses argument arrays without a shell and cancels a pending process on disposal", async () => {
     const directory = await mkdtemp(resolve(tmpdir(), "adc-cli-plugin-"));
     const file = resolve(directory, "adc");

@@ -6,7 +6,9 @@ import {
   type ReactNode
 } from "react";
 import { createRoot } from "react-dom/client";
+import { windowsInstallCommand } from "../../../packages/client/src/install-command.ts";
 import { AccountApp } from "./account-app.tsx";
+import { WorkspaceConsent } from "./workspace-consent.tsx";
 import {
   Activity,
   BookOpen,
@@ -229,6 +231,7 @@ function App() {
       ["/login", "/register"].includes(location.pathname) &&
       !oauth &&
       !hosted &&
+      new URLSearchParams(location.search).get("switch_account") !== "1" &&
       !new URLSearchParams(location.search).has("error")
     )
       return returnTo?.startsWith("/api/")
@@ -261,14 +264,25 @@ function App() {
               ? `/login?return_to=${encodeURIComponent(`/cli-login${location.search}`)}`
               : location.pathname.startsWith("/invitations/")
                 ? `/login?return_to=${encodeURIComponent(location.pathname)}`
+              : location.pathname.startsWith("/workspace-consent/")
+                ? `/login?return_to=${encodeURIComponent(location.pathname)}`
               : "/login"
         }
         replace
       />
     );
+  if (location.pathname.startsWith("/workspace-consent/"))
+    return <WorkspaceConsent id={location.pathname.split("/").at(-1)!} request={apiRequest} />;
   if (location.pathname === "/authorize" || location.pathname === "/cli-login") return <div>
     <AccountSelector accounts={accounts} value={selectedAccount} onChange={accountId => { setSelectedAccount(accountId); setError(""); }} />
-    {location.pathname === "/authorize" ? <OAuthConsent key={selectedAccount} request={request} teamSelected={!!accounts?.teams.some(team => team.accountId === selectedAccount)} /> : <CliLogin key={selectedAccount} request={request} />}
+    {location.pathname === "/authorize" ? <OAuthConsent key={selectedAccount} request={request}
+      accountName={user.name || user.email}
+      onSwitchAccount={async () => {
+        await apiRequest("/api/auth/sign-out", { method: "POST", body: "{}" });
+        setUser(null);
+        await navigate(`/login${location.search}`);
+      }}
+      teamSelected={!!accounts?.teams.some(team => team.accountId === selectedAccount)} /> : <CliLogin key={selectedAccount} request={request} />}
   </div>;
   const refresh = () => setRevision((value) => value + 1);
   const selectedTeam = accounts?.teams.find(team => team.accountId === selectedAccount);
@@ -511,14 +525,17 @@ function Devices({ request, revision, refresh, onError, accounts, selectedTeam }
     }
   };
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const powershellQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
   const unixCommand =
     pairing && installation
       ? `curl -fsSL ${quote(installation.installerUrl)} | sh -s -- --url ${quote(installation.controlPlaneUrl)} --download-url ${quote(installation.downloadUrl)} --code ${quote(pairing.code)}`
       : "";
   const windowsCommand =
     pairing && installation
-      ? `$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP ('adc-install-'+[guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest -UseBasicParsing -Uri ${powershellQuote(installation.windowsInstallerUrl)} -OutFile $p; & (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $p -Url ${powershellQuote(installation.controlPlaneUrl)} -DownloadUrl ${powershellQuote(installation.downloadUrl)} -Code ${powershellQuote(pairing.code)}; $ec=$LASTEXITCODE; Remove-Item $p -Force -ErrorAction SilentlyContinue; if($null -eq $ec -or $ec -ne 0){throw "ADC installer failed with exit code $ec"}`
+      ? windowsInstallCommand(installation.windowsInstallerUrl, {
+          url: installation.controlPlaneUrl,
+          downloadUrl: installation.downloadUrl,
+          code: pairing.code
+        })
       : "";
   const androidPairing =
     pairing && installation

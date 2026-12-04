@@ -217,6 +217,48 @@ async function fixture(
   };
 }
 
+it("requires an explicit authorized confirmation to retire input and refuses unknown outcomes", async () => {
+  const { app, client, store, record, advance } = await fixture();
+  const url = `/api/v1/invocations/${record.invocation.invocationId}/consumed`;
+  expect(
+    (
+      await app.inject({
+        method: "POST",
+        url,
+        headers: { authorization: "Bearer other-agent" },
+        payload: { retireInput: true }
+      })
+    ).statusCode
+  ).toBe(403);
+  expect(
+    (
+      await app.inject({
+        method: "POST",
+        url,
+        headers: { authorization: "Bearer storage-agent" },
+        payload: { retireInput: "true" }
+      })
+    ).statusCode
+  ).toBe(400);
+  expect(await client.acknowledgeResult(record.invocation.invocationId)).toBeUndefined();
+  expect((await store.getDispatchById(record.dispatchId))?.inputExpiresAt).toBeUndefined();
+  expect(
+    await client.acknowledgeResult(record.invocation.invocationId, { retireInput: true })
+  ).toEqual({ accepted: true, inputRetirementAccepted: true });
+  advance(storagePolicy().deliveryGraceMs);
+  await store.maintainStorage(new Date(epoch.getTime() + storagePolicy().deliveryGraceMs));
+  expect((await store.getDispatchById(record.dispatchId))?.detailsRetiredAt).toBeDefined();
+  const uncertain = await fixture(minute, "unknown_outcome");
+  expect(
+    await uncertain.client.acknowledgeResult(uncertain.record.invocation.invocationId, {
+      retireInput: true
+    })
+  ).toEqual({ accepted: true, inputRetirementAccepted: false });
+  expect(
+    (await uncertain.store.getDispatchById(uncertain.record.dispatchId))?.inputExpiresAt
+  ).toBeUndefined();
+});
+
 it("validates consumed bytes, protects authorization, and returns explicit HTTP 410 for expired images", async () => {
   const { app, client, store, record, data, artifactId, sha256, advance } = await fixture();
   expect(await client.artifact(artifactId)).toEqual(new Uint8Array(data));

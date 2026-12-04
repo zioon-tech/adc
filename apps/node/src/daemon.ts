@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   AdcClientError,
@@ -15,11 +15,15 @@ import {
   type NodePlatform,
   type ToolName
 } from "@adc/protocol";
-import { ToolRuntime, type CommandTemplate, type LocalRoot } from "@adc/tool-runtime";
+import { ToolRuntime, WorkspaceRuntime,
+  type CommandTemplate, type LocalRoot } from "@adc/tool-runtime";
+import { NativeTerminalFactory } from "./native-terminal.ts";
+import { WorkspaceNodeTransport } from "./workspace.ts";
 import { SharingConfigSchema, type McpProviderConfig, type SharingConfig } from "./config.ts";
 import { DockerIsolation } from "./isolation.ts";
 import { validateLocalDelegation } from "./delegation.ts";
 import { McpProviderManager } from "./mcp-providers.ts";
+import { InvocationOutputPublisher } from "./invocation-output.ts";
 import { nodePlatform } from "./platform.ts";
 import { NodeTransferRuntime } from "./transfer.ts";
 import { WakeLatch, WebSocketWakeSource, type NodeWakeSource } from "./wake.ts";
@@ -46,6 +50,7 @@ interface LocalAccess {
   accessMode?: "none" | "selected" | "home" | "full";
   mcpProviders?: McpProviderConfig[];
   sharing?: SharingConfig;
+  workspace?: { enabled: boolean; localToolsOrigin?: string | undefined; sshRoots: Record<string, string> };
 }
 
 function normalizeAccess(access: LocalAccess): Required<LocalAccess> {
@@ -54,7 +59,8 @@ function normalizeAccess(access: LocalAccess): Required<LocalAccess> {
     templates: access.templates ?? [],
     accessMode: access.accessMode ?? "selected",
     mcpProviders: access.mcpProviders ?? [],
-    sharing: SharingConfigSchema.parse(access.sharing)
+    sharing: SharingConfigSchema.parse(access.sharing),
+    workspace: access.workspace ?? { enabled: false, sshRoots: {} }
   };
 }
 
@@ -84,6 +90,8 @@ export interface NodeDaemonOptions {
   wakeSource?: NodeWakeSource;
   sharing?: SharingConfig;
   workerBundle?: string;
+  workspace?: { enabled: boolean; localToolsOrigin?: string | undefined; sshRoots?: Record<string, string> };
+  onConnectionState?: (state: "connected" | "reconnecting") => void;
 }
 
 export class NodeDaemon {
@@ -92,6 +100,7 @@ export class NodeDaemon {
   readonly providers: McpProviderManager;
   readonly transfers: NodeTransferRuntime;
   private readonly shutdown = new AbortController();
+  private readonly outputPublishers = new Map<string, InvocationOutputPublisher>();
   private readonly wakeSource: NodeWakeSource;
   private access: LocalAccess;
   private accessInitialized = false;
@@ -100,6 +109,9 @@ export class NodeDaemon {
   private announcedUpdateBuildId: string | undefined;
   private isolation: DockerIsolation | undefined;
   private isolationFingerprint = "";
+  private providerCapabilitiesFingerprint = "";
+  readonly workspaceRuntime?: WorkspaceRuntime;
+  private readonly workspaceTransport?: WorkspaceNodeTransport;
 
   constructor(private readonly options: NodeDaemonOptions) {
     this.access = normalizeAccess({
@@ -107,9 +119,15 @@ export class NodeDaemon {
       ...(options.templates ? { templates: options.templates } : {}),
       ...(options.accessMode ? { accessMode: options.accessMode } : {}),
       ...(options.mcpProviders ? { mcpProviders: options.mcpProviders } : {}),
-      ...(options.sharing ? { sharing: options.sharing } : {})
+      ...(options.sharing ? { sharing: options.sharing } : {}),
+      ...(options.workspace ? { workspace: { ...options.workspace, sshRoots: options.workspace.sshRoots ?? {} } } : {})
     });
     this.providers = options.mcpProviderManager ?? new McpProviderManager();
+    this.providers.onOutput = (invocation, payload) => {
+      const publisher = this.outputPublishers.get(invocation.invocationId);
+      if (!publisher) throw new Error("Invocation output publisher is unavailable.");
+      publisher.append(payload);
+    };
     this.api = options.fetcher
       ? new NodeApiClient(
           options.controlPlaneUrl,
@@ -144,6 +162,18 @@ export class NodeDaemon {
       ...(options.templates ? { templates: options.templates } : {})
     });
     this.transfers = new NodeTransferRuntime(options.nodeId, this.api, options.stateDirectory);
+    if (options.workspace?.enabled && options.accountId) {
+      this.workspaceRuntime = new WorkspaceRuntime({
+        roots: options.roots, nodeId: options.nodeId, accountId: options.accountId,
+        generation: randomBytes(24).toString("hex"),
+        terminalFactory: new NativeTerminalFactory()
+      });
+      this.workspaceTransport = new WorkspaceNodeTransport({
+        controlPlaneUrl: options.controlPlaneUrl, nodeId: options.nodeId,
+        privateKey: options.privateKey, runtime: this.workspaceRuntime,
+        onError: error => console.error(JSON.stringify({ level: "warn", component: "workspace", error: String(error) }))
+      });
+    }
   }
 
   private reloadAccess(): Promise<boolean> {
@@ -154,9 +184,10 @@ export class NodeDaemon {
           this.options.loadAccess ? await this.options.loadAccess() : this.access
         );
         const changed = accessFingerprint(next) !== accessFingerprint(this.access);
-        const providersBefore = JSON.stringify(this.providers.capabilities());
-        await this.providers.update(next.mcpProviders);
-        const providersChanged = providersBefore !== JSON.stringify(this.providers.capabilities());
+        this.providers.schedule(next.mcpProviders);
+        const providerCapabilities = JSON.stringify(this.providers.capabilities());
+        const providersChanged = this.providerCapabilitiesFingerprint !== providerCapabilities;
+        this.providerCapabilitiesFingerprint = providerCapabilities;
         const isolationFingerprint = JSON.stringify(next.sharing);
         if (isolationFingerprint !== this.isolationFingerprint) {
           this.isolation = undefined;
@@ -174,6 +205,7 @@ export class NodeDaemon {
         }
         if (!this.accessInitialized || changed) {
           this.runtime.updateAccess(next.roots, next.templates, next.accessMode === "full");
+          this.workspaceRuntime?.updateRoots(next.roots);
         }
         this.access = next;
         this.accessInitialized = true;
@@ -207,7 +239,7 @@ export class NodeDaemon {
       tools: [
         ...DESKTOP_TOOLS.map((name) => ({
           name,
-          version: "0.1.0",
+          version: name.startsWith("file.") && name !== "file.transfer" ? "0.2.0" : "0.1.0",
           risk:
             name.startsWith("file.") &&
             !["file.write", "file.edit", "file.patch", "file.transfer"].includes(name)
@@ -235,6 +267,7 @@ export class NodeDaemon {
       platform,
       nodeVersion: this.options.nodeVersion ?? "0.1.0",
       transferDataPlanes: ["local", "object"],
+      ...(this.workspaceRuntime ? { workspace: this.workspaceRuntime.feature } : {}),
       ...(this.access.sharing?.enabled ? { collaboration: {
         version: 1, trustedHost: this.access.sharing.trustedHost,
         isolation: this.isolation ? "container" : "none",
@@ -272,6 +305,7 @@ export class NodeDaemon {
   ): Promise<NodeDispatch | undefined> {
     await this.reloadAccess();
     const response = await this.api.poll(this.capability(), { activeTaskCount, claim });
+    this.options.onConnectionState?.("connected");
     this.announceUpdate(response.update);
     const configuredConcurrency = response.maxConcurrency;
     if (
@@ -397,8 +431,11 @@ export class NodeDaemon {
                   (!after || before.path !== after.path || (before.writable && !after.writable))) ||
                 (accessAtStart.accessMode === "full" && this.access.accessMode !== "full") ||
                 JSON.stringify(accessAtStart.templates) !== JSON.stringify(this.access.templates) ||
-                JSON.stringify(accessAtStart.mcpProviders) !==
-                  JSON.stringify(this.access.mcpProviders) ||
+                 (dispatch.invocation.tool.startsWith("mcp.") &&
+                   JSON.stringify(accessAtStart.mcpProviders?.find(provider =>
+                     dispatch.invocation.tool.startsWith(`mcp.${provider.providerId}.`))) !==
+                   JSON.stringify(this.access.mcpProviders?.find(provider =>
+                     dispatch.invocation.tool.startsWith(`mcp.${provider.providerId}.`)))) ||
                 (dispatch.invocation.delegation && JSON.stringify(accessAtStart.sharing) !== JSON.stringify(this.access.sharing))
               )
                 cancellation.abort();
@@ -410,8 +447,18 @@ export class NodeDaemon {
         }, this.options.configReloadIntervalMs ?? 1000)
       : undefined;
     configTimer?.unref();
+    let outputPublisher: InvocationOutputPublisher | undefined;
     try {
       const invocation = dispatch.invocation;
+      if (this.providers.supportsOutput(invocation.tool)) {
+        outputPublisher = new InvocationOutputPublisher({
+          controlPlaneUrl: this.options.controlPlaneUrl, nodeId: this.options.nodeId,
+          privateKey: this.options.privateKey, dispatch,
+          onFailure: () => cancellation.abort()
+        });
+        this.outputPublishers.set(invocation.invocationId, outputPublisher);
+        await outputPublisher.start(cancellation.signal);
+      }
       const delegated = invocation.delegation;
       const roots = delegated ? delegated.scope.roots.map((root) => ({ ...root, allowSensitivePaths: false })) : accessAtStart.roots;
       const templates = (accessAtStart.templates ?? []).filter((entry) => !delegated ||
@@ -459,12 +506,15 @@ export class NodeDaemon {
           data
         });
       }
+      if (outputPublisher && !cancellation.signal.aborted) await outputPublisher.finish(cancellation.signal);
       await this.api.complete({
         dispatchId: dispatch.dispatchId,
         leaseToken: dispatch.leaseToken,
         result
       });
     } finally {
+      this.outputPublishers.delete(dispatch.invocation.invocationId);
+      await outputPublisher?.close();
       finished = true;
       clearInterval(renewTimer);
       if (configTimer) clearInterval(configTimer);
@@ -490,6 +540,7 @@ export class NodeDaemon {
       ? AbortSignal.any([signal, this.shutdown.signal])
       : this.shutdown.signal;
     const wake = new WakeLatch();
+    const workspaceTask = this.workspaceTransport?.run(lifecycle);
     const wakeTask = this.wakeSource
       .run(() => wake.notify(), lifecycle)
       .catch((error) => {
@@ -536,6 +587,7 @@ export class NodeDaemon {
           if (!claim && active.size < this.maxConcurrency) continue;
           await this.waitForWork(wake, this.options.pollIntervalMs ?? 30_000, lifecycle);
         } catch (error) {
+          if (!lifecycle.aborted) this.options.onConnectionState?.("reconnecting");
           console.error(
             JSON.stringify({
               level: "error",
@@ -548,6 +600,9 @@ export class NodeDaemon {
         }
       }
     } finally {
+      this.shutdown.abort();
+      this.workspaceRuntime?.close();
+      await workspaceTask;
       await wakeTask;
       await Promise.allSettled([...active]);
       await this.providers.close();

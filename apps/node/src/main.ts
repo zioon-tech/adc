@@ -22,13 +22,17 @@ import {
 } from "./config.ts";
 import {
   installService,
+  restartService,
   serviceStatus,
   showLogs,
   startService,
+  showBackgroundStarted,
   stopService,
   uninstall
 } from "./service.ts";
 import { nodePlatform } from "./platform.ts";
+import { activateProviderPackage, installProviderPackage, listProviderVersions } from "./provider-packages.ts";
+import { foregroundGuidance, runtimeFeedback } from "./run-feedback.ts";
 
 const InstalledReleaseSchema = z
   .object({
@@ -67,16 +71,24 @@ Usage:
   adc-node roots list
   adc-node roots add FOLDER [--root-id ID] [--label NAME] [--read-only]
   adc-node roots remove ROOT_ID
+  adc-node workspace on|off  Use the bundled native terminal and authorized folders
   adc-node templates list
   adc-node templates add TEMPLATE_ID --root ROOT_ID --command COMMAND
                          [--timeout MILLISECONDS] [--project PROJECT_ID] [--read-only]
   adc-node templates remove TEMPLATE_ID [--root ROOT_ID] [--project PROJECT_ID]
   adc-node mcp list
   adc-node mcp add PROVIDER_ID --stdio COMMAND [--name NAME] [--args JSON] [--env-file PATH] [--cwd PATH]
+                             [--execution-context adc-v1]
   adc-node mcp add PROVIDER_ID --http URL [--name NAME] [--headers-file PATH]
   adc-node mcp remove PROVIDER_ID
-  adc-node status | start | stop | restart | logs
-  adc-node run               Run in the foreground
+  adc-node mcp install PACKAGE_FILE_OR_HTTPS_URL --sha256 DIGEST
+  adc-node mcp versions PROVIDER_ID
+  adc-node mcp activate PROVIDER_ID --sha256 DIGEST
+  adc-node mcp rollback PROVIDER_ID
+  adc-node status | logs     查看后台状态 / 日志
+  adc-node start             后台运行，可以关闭终端窗口
+  adc-node stop | restart    停止 / 重启后台服务
+  adc-node run               前台运行，关闭窗口或 Ctrl+C 会停止连接
   adc-node rotate-key        Rotate this device's identity key
   adc-node unpair --confirm NODE_ID
                               Remove local identity, preserve durable receipts
@@ -105,10 +117,13 @@ function argumentsMap(args: string[]): Map<string, string> {
     "cwd",
     "http",
     "headers-file",
+    "execution-context",
+    "sha256",
     "root",
     "command",
     "timeout",
-    "project"
+    "project",
+    "local-tools-origin", "ssh-roots-file"
   ]);
   for (let index = 0; index < args.length; index++) {
     const key = args[index]?.replace(/^--/, "");
@@ -280,6 +295,20 @@ async function main(): Promise<void> {
       console.log("Paired. Start in the foreground with adc-node run.");
     return;
   }
+  if (command === "workspace") {
+    const config = await loadConfig(), mode = process.argv[3];
+    if (!mode) { console.log(JSON.stringify(config.workspace, null, 2)); return; }
+    if (!["on", "off"].includes(mode)) throw new Error("Use workspace on or off.");
+    const args = argumentsMap(process.argv.slice(4));
+    if (args.has("local-tools-origin") || args.has("ssh-roots-file"))
+      throw new Error("ADC includes its terminal backend. Use `adc-node workspace on` without a backend URL. For SSH, connect the remote ADC Node.");
+    const next = ConfigSchema.parse({ ...config, workspace: {
+      enabled: mode === "on", sshRoots: {}
+    } });
+    await saveConfig(next);
+    console.log(JSON.stringify({ workspace: next.workspace, restartRequired: true }));
+    return;
+  }
   if (command === "sharing") {
     const config = await loadConfig();
     const mode = process.argv[3];
@@ -429,14 +458,17 @@ async function main(): Promise<void> {
                     command: provider.command,
                     args: provider.args,
                     cwd: provider.cwd,
-                    envKeys: Object.keys(provider.env).sort()
+                    envKeys: Object.keys(provider.env).sort(),
+                     ...(provider.package ? { package: provider.package } : {}),
+                    ...(provider.executionContext ? { executionContext: provider.executionContext } : {})
                   }
                 : {
                     providerId: provider.providerId,
                     name: provider.name,
                     transport: provider.transport,
                     url: provider.url,
-                    headerNames: Object.keys(provider.headers).sort()
+                    headerNames: Object.keys(provider.headers).sort(),
+                    ...(provider.executionContext ? { executionContext: provider.executionContext } : {})
                   }
             )
           },
@@ -448,6 +480,33 @@ async function main(): Promise<void> {
     }
     const providerId = process.argv[4];
     if (!providerId) throw new Error("Supply an MCP Provider ID.");
+    if (action === "versions") {
+      console.log(JSON.stringify({ providerId, versions: await listProviderVersions(config, providerId) }, null, 2));
+      return;
+    }
+    if (["install", "activate", "rollback"].includes(action)) {
+      const args = argumentsMap(process.argv.slice(5));
+      const current = config.mcpProviders.find(provider => provider.providerId === providerId);
+      const sha256 = action === "rollback" && current?.transport === "stdio"
+        ? current.package?.previousSha256 : args.get("sha256");
+      if (!sha256) throw new Error(action === "rollback" ? "No previous managed version is available." : "Supply --sha256 DIGEST.");
+      const provider = action === "install"
+        ? await installProviderPackage(config, providerId, sha256)
+        : await activateProviderPackage(config, providerId, sha256);
+      // Health checking may take seconds. Merge into the latest owner configuration
+      // so a root edit during staging is not overwritten.
+      const latest = await loadConfig();
+      if (latest.nodeId !== config.nodeId || latest.stateDirectory !== config.stateDirectory)
+        throw new Error("Device identity changed during provider preparation; retry.");
+      const original = config.mcpProviders.find(entry => entry.providerId === provider.providerId);
+      const active = latest.mcpProviders.find(entry => entry.providerId === provider.providerId);
+      if (JSON.stringify(original) !== JSON.stringify(active))
+        throw new Error("Provider configuration changed during preparation; retry.");
+      latest.mcpProviders = [...latest.mcpProviders.filter(entry => entry.providerId !== provider.providerId), provider];
+      await saveConfig(ConfigSchema.parse(latest));
+      console.log(JSON.stringify({ providerId: provider.providerId, action, package: provider.transport === "stdio" ? provider.package : undefined, reload: "automatic" }));
+      return;
+    }
     if (action === "add") {
       const args = argumentsMap(process.argv.slice(5));
       if (args.has("stdio") === args.has("http"))
@@ -463,6 +522,7 @@ async function main(): Promise<void> {
               command: required(args, "stdio"),
               args: jsonOption<unknown>(args, "args", []),
               env: await jsonFileOption<unknown>(args, "env-file", {}),
+              ...(args.get("execution-context") ? { executionContext: args.get("execution-context") } : {}),
               ...(args.get("cwd") ? { cwd: args.get("cwd") } : {})
             }
           : {
@@ -470,7 +530,8 @@ async function main(): Promise<void> {
               name: args.get("name") ?? providerId,
               transport: "http" as const,
               url: required(args, "http"),
-              headers: await jsonFileOption<unknown>(args, "headers-file", {})
+              headers: await jsonFileOption<unknown>(args, "headers-file", {}),
+              ...(args.get("execution-context") ? { executionContext: args.get("execution-context") } : {})
             }
       );
       config.mcpProviders.push(provider);
@@ -480,7 +541,7 @@ async function main(): Promise<void> {
       config.mcpProviders = config.mcpProviders.filter(
         (provider) => provider.providerId !== providerId
       );
-    } else throw new Error("Use adc-node mcp list|add|remove.");
+    } else throw new Error("Use adc-node mcp list|add|remove|install|versions|activate|rollback.");
     const validated = ConfigSchema.parse(config);
     await saveConfig(validated);
     console.log(
@@ -508,15 +569,17 @@ async function main(): Promise<void> {
   }
   if (command === "start") {
     await startService();
+    await showBackgroundStarted();
     return;
   }
   if (command === "stop") {
     await stopService();
+    console.log("后台服务已停止。重新启动：adc-node start");
     return;
   }
   if (command === "restart") {
-    await stopService();
-    await startService();
+    await restartService();
+    await showBackgroundStarted();
     return;
   }
   if (command === "logs") {
@@ -559,10 +622,15 @@ async function main(): Promise<void> {
   }
   if (command === "run") {
     const config = await loadConfig();
+    const statusPath = process.env.ADC_SERVICE_STATUS_FILE;
+    const foreground = !statusPath && !!process.stdout.isTTY;
+    if (foreground) console.log(foregroundGuidance(version, config.nodeId));
+    const feedback = runtimeFeedback(statusPath, foreground);
     const daemon = new NodeDaemon({
       ...config,
       nodeVersion: version,
       ...(buildId ? { buildId } : {}),
+      onConnectionState: feedback,
       loadAccess: async () => {
         const current = await loadConfig();
         if (
@@ -572,13 +640,22 @@ async function main(): Promise<void> {
           )
         )
           throw new Error("Device identity changed; restart the connector.");
+        if (JSON.stringify(current.workspace) !== JSON.stringify(config.workspace)) {
+          daemon.stop();
+          throw new Error("Workspace backend changed; restart the Node to establish a new generation.");
+        }
         return current;
       }
     });
     const abort = new AbortController();
     process.once("SIGINT", () => abort.abort());
     process.once("SIGTERM", () => abort.abort());
-    await daemon.run(abort.signal);
+    feedback("connecting");
+    try {
+      await daemon.run(abort.signal);
+    } finally {
+      feedback("stopped");
+    }
     return;
   }
   throw new Error(usage);

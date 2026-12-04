@@ -53,6 +53,37 @@ async function fixture() {
 }
 
 describe("Android release distribution", () => {
+  it("uses the configured CDN without changing the qualified APK or certificate", async () => {
+    const { distribution, manifest, file } = await fixture();
+    distribution.downloadUrl = "https://downloads.zioon.tech/adc/android";
+    const release = await readAndroidRelease(distribution);
+    expect(release?.apk).toEqual({
+      ...manifest.apk,
+      url: `https://downloads.zioon.tech/adc/android/${file}`
+    });
+    await writeFile(resolve(distribution.directory, "manifest.json"), JSON.stringify(release));
+    await expect(readAndroidRelease(distribution)).resolves.toEqual(release);
+    const app = Fastify();
+    apps.push(app);
+    registerAndroidDistributionRoutes(app, distribution);
+    const legacy = await app.inject({
+      url: "/downloads/android/manifest.json",
+      headers: { "user-agent": "ADC-Mobile-Node/0.2.8" }
+    });
+    expect(legacy.statusCode).toBe(200);
+    expect(legacy.json().apk.url).toBe(manifest.apk.url);
+  });
+
+  it("rejects unconfigured external APK origins even when a CDN is configured", async () => {
+    const { distribution, manifest, file } = await fixture();
+    distribution.downloadUrl = "https://downloads.zioon.tech/adc/android";
+    manifest.apk.url = `https://untrusted.example.com/adc/android/${file}`;
+    await writeFile(resolve(distribution.directory, "manifest.json"), JSON.stringify(manifest));
+    await expect(readAndroidRelease(distribution)).rejects.toThrow(
+      "configured public download origin"
+    );
+  });
+
   it("binds email app links to the qualified APK certificate", async () => {
     const { distribution, directory, file, manifest } = await fixture();
     const app = Fastify();

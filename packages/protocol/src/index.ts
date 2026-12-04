@@ -1,5 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
+import { WorkspaceFeatureSchema } from "./workspace.ts";
+export * from "./workspace.ts";
 
 export const PROTOCOL_VERSION = "0.1" as const;
 /** A model's declared purpose, never an authorization or proof of execution. */
@@ -157,10 +159,14 @@ const LegacyRootFileShape = {
 const AbsoluteFileShape = { path: AbsolutePathSchema } as const;
 
 const FileListOptions = {
+  maxDepth: z.number().int().min(1).max(32).optional(),
+  metadata: z.boolean().optional(),
   glob: z.string().min(1).max(512).optional(),
   maxEntries: z.number().int().min(1).max(10_000).default(1000)
 } as const;
 const FileReadOptions = {
+  offsetLines: z.number().int().min(0).max(10_000_000).optional(),
+  limitLines: z.number().int().min(1).max(100_000).optional(),
   encoding: z.literal("utf8").default("utf8"),
   maxBytes: z
     .number()
@@ -170,15 +176,22 @@ const FileReadOptions = {
     .default(1024 * 1024)
 } as const;
 const FileSearchOptions = {
+  regex: z.boolean().optional(),
+  ignoreCase: z.boolean().optional(),
+  beforeContext: z.number().int().min(0).max(100).optional(),
+  afterContext: z.number().int().min(0).max(100).optional(),
+  globs: z.array(z.string().min(1).max(512)).max(20).optional(),
   query: z.string().min(1).max(1000),
   glob: z.string().min(1).max(512).optional(),
   maxMatches: z.number().int().min(1).max(10_000).default(1000)
 } as const;
 const FileWriteOptions = {
+  expectedHash: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
   content: z.string().max(10 * 1024 * 1024),
   createOnly: z.boolean().default(false)
 } as const;
 const FileEditOptions = {
+  expectedHash: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
   oldText: z.string().min(1),
   newText: z.string(),
   replaceAll: z.boolean().default(false)
@@ -960,6 +973,7 @@ export const ToolCapabilitySchema = z
     description: z.string().min(1).max(4000).optional(),
     inputSchema: JsonObjectSchema.optional(),
     outputSchema: JsonObjectSchema.optional(),
+    outputStreaming: z.boolean().optional(),
     provider: z
       .object({
         kind: z.literal("mcp"),
@@ -1023,6 +1037,7 @@ export const CapabilitySchema = z
     accessMode: z.enum(["none", "selected", "home", "full"]).optional(),
     nodeVersion: z.string().min(1).max(64),
     transferDataPlanes: z.array(z.enum(["local", "object"])).optional(),
+    workspace: WorkspaceFeatureSchema.optional(),
     collaboration: z
       .object({
         version: z.literal(1),

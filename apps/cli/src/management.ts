@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { resolve } from "node:path";
 import {
+  windowsInstallCommand,
   type AccessProfile,
   type AccessSettings,
   type AdcClient,
@@ -137,10 +138,6 @@ async function fileInput(flags: Flags): Promise<Record<string, unknown>> {
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
-}
-
-function powershellQuote(value: string): string {
-  return `'${value.replaceAll("'", "''")}'`;
 }
 
 function selectOne<T>(
@@ -466,25 +463,16 @@ export async function runManagementCommand(input: {
       const windows = platform === "windows" || platform === "win32";
       let installCommand: string;
       if (windows && installation.available && installation.windowsInstallerUrl) {
-        const windowsArgs = [
-          `-Url ${powershellQuote(installation.controlPlaneUrl ?? url)}`,
-          ...(installation.downloadUrl
-            ? [`-DownloadUrl ${powershellQuote(installation.downloadUrl)}`]
-            : []),
-          `-Code ${powershellQuote(pairing.code)}`,
-          ...(stringFlag(flags, "name")
-            ? [`-Label ${powershellQuote(stringFlag(flags, "name")!)}`]
-            : []),
-          ...(stringFlag(flags, "access")
-            ? [`-Access ${powershellQuote(stringFlag(flags, "access")!)}`]
-            : []),
-          ...(stringFlag(flags, "root")
-            ? [`-RootPath ${powershellQuote(stringFlag(flags, "root")!)}`]
-            : []),
-          ...(flags.has("read-only") ? ["-ReadOnly"] : []),
-          ...(flags.has("no-service") ? ["-NoService"] : [])
-        ].join(" ");
-        installCommand = `$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $p=Join-Path $env:TEMP ('adc-install-'+[guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest -UseBasicParsing -Uri ${powershellQuote(installation.windowsInstallerUrl)} -OutFile $p; & (Join-Path $env:SystemRoot 'System32\\WindowsPowerShell\\v1.0\\powershell.exe') -NoProfile -ExecutionPolicy Bypass -File $p ${windowsArgs}; $ec=$LASTEXITCODE; Remove-Item $p -Force -ErrorAction SilentlyContinue; if($null -eq $ec -or $ec -ne 0){throw "ADC installer failed with exit code $ec"}`;
+        installCommand = windowsInstallCommand(installation.windowsInstallerUrl, {
+          url: installation.controlPlaneUrl ?? url,
+          downloadUrl: installation.downloadUrl,
+          code: pairing.code,
+          label: stringFlag(flags, "name"),
+          access: stringFlag(flags, "access"),
+          rootPath: stringFlag(flags, "root"),
+          readOnly: flags.has("read-only"),
+          noService: flags.has("no-service")
+        });
       } else if (!windows && installation.available && installation.installerUrl) {
         installCommand = `curl -fsSL ${shellQuote(installation.installerUrl)} | sh -s -- ${setupArgs}`;
       } else {

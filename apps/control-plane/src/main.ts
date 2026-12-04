@@ -1,11 +1,12 @@
 import { IdentityStore, PostgresStore } from "@adc/db";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import nodemailer from "nodemailer";
 import { createControlPlane } from "./app.ts";
 import { createAuthentication, type AuthenticationOptions } from "./auth.ts";
 import { createAccessService } from "./access.ts";
 import { registerZioonAccounts } from "./zioon-register.mjs";
+import { registrationSourceResolver } from "./zioon-registration-source.mjs";
 import { parseCorsOrigins } from "./cors.ts";
 import { LocalContentAddressedAssetStore } from "./asset-store.ts";
 import { LocalTransferBlobStore } from "./transfer-store.ts";
@@ -41,6 +42,14 @@ if (!publicURL)
     "ADC_PUBLIC_URL is required, for example http://localhost:8787 or https://devices.example.com"
   );
 const origin = new URL(publicURL);
+const workspaceDirectOrigins = (process.env.ADC_WORKSPACE_DIRECT_ORIGINS ?? "").split(",").map(s => s.trim()).filter(Boolean);
+for (const value of workspaceDirectOrigins) {
+  const url = new URL(value);
+  if (url.origin !== value || url.username || url.password || url.search || url.hash
+    || (url.protocol !== "https:" && !(url.protocol === "http:"
+      && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname))))
+    throw new Error("ADC_WORKSPACE_DIRECT_ORIGINS requires exact HTTPS origins or local loopback origins.");
+}
 if (origin.username || origin.password || origin.search || origin.hash || origin.pathname !== "/") {
   throw new Error("ADC_PUBLIC_URL must be an origin without a path, credentials or query.");
 }
@@ -99,8 +108,20 @@ const authenticationOptions: AuthenticationOptions = {
   pool: store.pool,
   baseURL: publicURL,
   secret,
+  appName: process.env.ADC_AUTH_APP_NAME || (accountOrigin ? "Zioon Account" : "Agent Device Cloud"),
+  cookiePrefix: process.env.ADC_AUTH_COOKIE_PREFIX || (accountCookieDomain ? "zioon" : "adc"),
+  workspaceDirectRedirectUris: (process.env.ADC_WORKSPACE_DIRECT_REDIRECT_URIS || "").split(",").map(s => s.trim()).filter(Boolean),
+  workspaceDirectNavigationQueryKeys: (process.env.ADC_WORKSPACE_DIRECT_NAVIGATION_QUERY_KEYS || "").split(",").map(s => s.trim()).filter(Boolean),
   registrationEnabled: process.env.ADC_REGISTRATION_ENABLED !== "false",
   requireEmailVerification: process.env.ADC_REQUIRE_EMAIL_VERIFICATION === "true",
+  ...(process.env.ADC_ACCOUNT_OIDC_ISSUER ? { accountOidc: {
+    issuer: process.env.ADC_ACCOUNT_OIDC_ISSUER,
+    clientId: process.env.ADC_ACCOUNT_OIDC_CLIENT_ID || "",
+    providerId: process.env.ADC_ACCOUNT_OIDC_PROVIDER_ID || "account",
+    name: process.env.ADC_ACCOUNT_OIDC_NAME || "Account",
+    ...(process.env.ADC_ACCOUNT_OIDC_CLIENT_SECRET
+      ? { clientSecret: process.env.ADC_ACCOUNT_OIDC_CLIENT_SECRET } : {})
+  } } : {}),
   allowDynamicClientRegistration: process.env.ADC_OAUTH_DYNAMIC_REGISTRATION === "true",
   ...(accountOrigin
     ? {
@@ -127,7 +148,7 @@ const authenticationOptions: AuthenticationOptions = {
           const result = await mailer.sendMail({
             ...mail,
             from: process.env.ZIOON_ACCOUNT_SMTP_FROM ?? {
-              name: "Zioon Account",
+              name: process.env.ADC_AUTH_APP_NAME || (accountOrigin ? "Zioon Account" : "Agent Device Cloud"),
               address:
                 process.env.ADC_SMTP_FROM?.match(/<([^<>]+)>/)?.[1] ??
                 process.env.ADC_SMTP_FROM ??
@@ -141,11 +162,25 @@ const authenticationOptions: AuthenticationOptions = {
       }
     : {})
 };
-const authentication = createAuthentication(authenticationOptions);
+const registrationClients = process.env.ZIOON_ACCOUNT_CLIENTS_FILE
+  ? JSON.parse(readFileSync(process.env.ZIOON_ACCOUNT_CLIENTS_FILE, "utf8"))
+  : [];
+const authentication = createAuthentication({
+  ...authenticationOptions,
+  registrationSource: registrationSourceResolver({
+    origin: origin.origin,
+    clients: registrationClients,
+    directSource: "adc"
+  })
+});
 const accountAuthentication = accountOrigin
   ? createAuthentication({
       ...authenticationOptions,
       baseURL: accountOrigin,
+      registrationSource: registrationSourceResolver({
+        origin: new URL(accountOrigin).origin,
+        clients: registrationClients
+      }),
       trustedOrigins: [origin.origin],
       allowDynamicClientRegistration: false
     })
@@ -193,6 +228,9 @@ const app = await createControlPlane({
   store,
   access,
   logger: true,
+  workspaceEnabled: process.env.ADC_WORKSPACE_ENABLED === "1",
+  workspaceOrigins: (process.env.ADC_WORKSPACE_ORIGINS ?? "").split(",").filter(Boolean),
+  workspaceDirectOrigins,
   consoleDirectory,
   ...(assetStore ? { assetStore } : {}),
   ...(transferStore ? { transferStore } : {}),
@@ -218,6 +256,9 @@ const app = await createControlPlane({
     ...(process.env.ADC_NODE_DOWNLOAD_URL ? { downloadUrl: process.env.ADC_NODE_DOWNLOAD_URL } : {})
   },
   androidDistribution: {
+    ...(process.env.ADC_ANDROID_DOWNLOAD_URL
+      ? { downloadUrl: process.env.ADC_ANDROID_DOWNLOAD_URL }
+      : {}),
     directory:
       process.env.ADC_ANDROID_RELEASE_DIR ||
       fileURLToPath(new URL("../../../dist/android", import.meta.url)),

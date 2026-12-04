@@ -2,6 +2,9 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from "
 import { Languages } from "lucide-react";
 
 export const zh = {
+  "Add authorization": "添加授权",
+  "Refresh authorizations": "刷新授权",
+  "Add an authorization, then choose it to continue connecting.": "添加授权后，选择它继续连接。",
   "List devices": "列出设备",
   "Device status": "设备状态",
   "List folders": "浏览目录",

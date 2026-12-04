@@ -41,6 +41,65 @@ export function localize(value: LocalizedText, locale: Locale): string {
 }
 
 const latestRelease: PublicContentEntry = {
+  path: "/updates/connector-0-1-13",
+  kind: "Product update",
+  title: text(
+    "Connector 0.1.13: Windows background service and clearer command feedback",
+    "Connector 0.1.13：Windows 后台运行与清晰的命令提示"
+  ),
+  summary: text(
+    "Run the Windows Connector without an open terminal and distinguish process startup from a successful device connection.",
+    "Windows Connector 无需保留终端窗口，命令明确区分进程启动与设备连接成功。"
+  ),
+  publishedAt: "2026-12-03",
+  updatedAt: "2026-12-03",
+  readingMinutes: 2,
+  keywords: ["ADC Connector 0.1.13", "Windows", "background service"],
+  listed: true,
+  relatedPaths: ["/docs/connector", "/updates/connector-0-1-9"],
+  sections: [
+    {
+      id: "background",
+      title: text("Keep the Connector running", "保持 Connector 后台运行"),
+      paragraphs: [
+        text(
+          "Windows background startup uses the bundled windowless launcher. The scheduled task starts it after login and retries failures; stopping or restarting cleans up the Connector and its child processes.",
+          "Windows 后台任务使用内置的无窗口启动器，登录后自动启动并在失败后重试；停止或重启会清理 Connector 及其子进程。"
+        ),
+        text(
+          "The run command stays in the foreground and stops when its terminal closes. The start command waits for process initialization, then explains how to inspect status, read logs and stop the service. Device connectivity is reported separately.",
+          "run 在前台运行，关闭终端后连接停止；start 等待后台进程初始化，再提示状态、日志及停止命令。设备是否连接成功单独报告。"
+        )
+      ]
+    },
+    {
+      id: "update",
+      title: text("Update an existing device", "更新已有设备"),
+      paragraphs: [
+        text(
+          "Stop an active foreground run with Ctrl+C, update, then start the background service. Existing pairing and authorized directories are retained. The device cannot respond while the computer is shut down, logged out or asleep.",
+          "先用 Ctrl+C 停止前台 run，再更新并启动后台服务。已有配对与目录授权保留；电脑关机、注销或休眠期间无法响应任务。"
+        )
+      ],
+      code: "adc update\nadc-node start\nadc-node status\nadc task wait JOB_ID --wait 4000 --json"
+    },
+    {
+      id: "status",
+      title: text("Check connection and task status", "检查连接与任务状态"),
+      paragraphs: [
+        text(
+          "A running background process and an online device are separate states. Inspect status and logs when the control plane cannot be reached; use the existing task-wait API to follow an already submitted task.",
+          "后台进程运行与设备在线是两种状态。暂时无法连接服务时可检查状态与日志；已提交的任务继续通过既有 task-wait 接口查询。"
+        )
+      ],
+      code: `adc-node status
+adc-node logs
+adc invoke task.wait --args '{"jobId":"JOB_ID","waitMs":4000}' --json`
+    }
+  ]
+};
+
+const release019: PublicContentEntry = {
   path: "/updates/connector-0-1-9",
   kind: "Product update",
   title: text(
@@ -100,9 +159,9 @@ adc update
 adc task wait JOB_ID --wait 4000 --json
 adc invoke task.wait --args '{"jobId":"JOB_ID","waitMs":4000}' --json`,
       links: [
-        { href: "/downloads/sdk/manifest.json", label: text("SDK manifest", "SDK 下载清单") },
+        { href: "https://downloads.zioon.tech/adc/sdk/manifest.json", label: text("SDK manifest", "SDK 下载清单") },
         {
-          href: "/downloads/android/manifest.json",
+          href: "https://downloads.zioon.tech/adc/android/manifest.json",
           label: text("Android manifest", "Android 下载清单")
         }
       ]
@@ -170,9 +229,9 @@ adc update
 adc task wait JOB_ID --wait 4000 --json
 adc invoke task.wait --args '{"jobId":"JOB_ID","waitMs":4000}' --json`,
       links: [
-        { href: "/downloads/sdk/manifest.json", label: text("SDK manifest", "SDK 下载清单") },
+        { href: "https://downloads.zioon.tech/adc/sdk/manifest.json", label: text("SDK manifest", "SDK 下载清单") },
         {
-          href: "/downloads/android/manifest.json",
+          href: "https://downloads.zioon.tech/adc/android/manifest.json",
           label: text("Android manifest", "Android 下载清单")
         }
       ]
@@ -234,12 +293,12 @@ const invocationContextRelease: PublicContentEntry = {
       code: `adc update --check
 adc update
 adc --version
-SDK_FILE=$(curl -fsSL https://adc.zioon.tech/downloads/sdk/manifest.json |
+SDK_FILE=$(curl -fsSL https://downloads.zioon.tech/adc/sdk/manifest.json |
   node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>console.log(JSON.parse(s).archive.file))')
-npm install "https://adc.zioon.tech/downloads/sdk/$SDK_FILE"`,
+npm install "https://downloads.zioon.tech/adc/sdk/$SDK_FILE"`,
       links: [
         {
-          href: "/downloads/sdk/manifest.json",
+          href: "https://downloads.zioon.tech/adc/sdk/manifest.json",
           label: text("SDK download manifest", "SDK 下载清单")
         }
       ]
@@ -446,6 +505,7 @@ const olderContentOrder = [
 
 export const publicContent: PublicContentEntry[] = [
   latestRelease,
+  release019,
   steadierScreenRelease,
   invocationContextRelease,
   previousRelease,

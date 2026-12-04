@@ -43,6 +43,7 @@ services:
       ADC_CORS_ORIGINS: ${ADC_CORS_ORIGINS:-}
       ADC_CONSOLE_DIR: /app/apps/console/dist
       ADC_NODE_DOWNLOAD_URL: ${ADC_NODE_DOWNLOAD_URL:-}
+      ADC_ANDROID_DOWNLOAD_URL: ${ADC_ANDROID_DOWNLOAD_URL:-}
       ADC_ANDROID_RELEASE_DIR: /var/lib/agent-device-cloud/android-releases
       ADC_ASSET_DIR: /var/lib/agent-device-cloud/assets
       ADC_STORAGE_DELIVERY_GRACE_MS: ${ADC_STORAGE_DELIVERY_GRACE_MS:-600000}

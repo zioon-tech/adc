@@ -147,13 +147,16 @@ export async function maintainPostgresStorage(
       FROM batch WHERE a.artifact_id = batch.artifact_id`,
     [stamp, limit, policy.batchBytes]
   );
-  // Retire request payloads after the detail window. Keep routing/permission fields
+  // Retire durably consumed inputs after grace, otherwise after the detail window.
+  // Unknown outcomes retain the original fallback for reconciliation.
+  // Keep routing/permission fields
   // and the original input_hash so replay cannot enqueue a completed side effect.
   const details = await client.query(
     `WITH batch AS (
       SELECT dispatch_id FROM adc_dispatches WHERE details_retired_at IS NULL
-      AND status IN ${terminal} AND updated_at <= $1
-      ORDER BY updated_at LIMIT $2 FOR UPDATE SKIP LOCKED
+      AND status IN ${terminal} AND (updated_at <= $1 OR
+        (status <> 'unknown_outcome' AND input_expires_at <= $3))
+      ORDER BY COALESCE(input_expires_at, updated_at), dispatch_id LIMIT $2 FOR UPDATE SKIP LOCKED
     ) UPDATE adc_dispatches d SET details_retired_at = $3,
       invocation = jsonb_set(invocation, '{args}',
         COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(invocation->'args')
@@ -166,8 +169,11 @@ export async function maintainPostgresStorage(
   const approvals = await client.query(
     `WITH batch AS (
       SELECT approval_id FROM adc_approvals a WHERE storage_details_retired_at IS NULL
-      AND COALESCE(resolved_at, expires_at) <= $1
-      AND (status <> 'pending' OR expires_at <= $1)
+      AND ((COALESCE(resolved_at, expires_at) <= $1
+        AND (status <> 'pending' OR expires_at <= $1)) OR EXISTS (
+          SELECT 1 FROM adc_dispatches d WHERE d.invocation_id = a.invocation_id
+          AND d.status IN ('succeeded', 'failed', 'denied', 'cancelled')
+          AND d.input_expires_at <= $3))
       AND NOT EXISTS (SELECT 1 FROM adc_dispatches d WHERE d.invocation_id = a.invocation_id
         AND d.status NOT IN ${terminal})
       ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED
@@ -229,7 +235,8 @@ export async function postgresStorageUsage(
        UNION ALL
        SELECT COALESCE(input_bytes, octet_length((invocation->'args')::text), 0),
          CASE WHEN details_retired_at IS NULL AND status IN ('succeeded', 'failed', 'denied', 'cancelled', 'unknown_outcome')
-           THEN updated_at + $2 * interval '1 millisecond' END, false, 'input'
+           THEN LEAST(updated_at + $2 * interval '1 millisecond',
+             CASE WHEN status <> 'unknown_outcome' THEN input_expires_at END) END, false, 'input'
          FROM adc_dispatches
        UNION ALL
        SELECT byte_size, expires_at, retired_at IS NOT NULL, 'artifact' FROM adc_artifacts

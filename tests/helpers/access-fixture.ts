@@ -5,7 +5,7 @@ import type { AccessService, Principal } from "../../apps/control-plane/src/acce
 export function accessFixture(options: {
   cookie: string;
   origin?: string;
-  agents?: Record<string, { accountId: string; grantId: string }>;
+  agents?: Record<string, { accountId: string; grantId: string; credentialId?: string }>;
 }): AccessService {
   return {
     origin: options.origin ?? "http://adc.test",

@@ -10,6 +10,7 @@
     "@adc/policy": "workspace:*",
     "@adc/protocol": "workspace:*",
     "diff": "^8.0.2",
-    "fast-glob": "^3.3.3"
+    "fast-glob": "^3.3.3",
+    "ws": "^8.18.3"
   }
 }

@@ -7,6 +7,23 @@ import { z } from "zod";
 export interface AndroidDistribution {
   directory: string;
   publicUrl: string;
+  downloadUrl?: string;
+}
+
+function downloadBase(distribution: AndroidDistribution): string {
+  const url = new URL(distribution.downloadUrl ?? "/downloads/android", distribution.publicUrl);
+  if (
+    url.username ||
+    url.password ||
+    url.search ||
+    url.hash ||
+    (url.protocol !== "https:" &&
+      !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))) ||
+    !["/downloads/android", "/adc/android"].includes(url.pathname.replace(/\/$/, ""))
+  ) {
+    throw new Error("Android download URL must use HTTPS and an allowed Android release path.");
+  }
+  return url.href.replace(/\/$/, "");
 }
 
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/);
@@ -55,7 +72,7 @@ export async function androidPreviewInfo(
     const metadata = await stat(resolve(distribution.directory, PREVIEW_FILE));
     if (!metadata.isFile() || metadata.size <= 0 || metadata.size > MAX_APK_BYTES) return;
     return {
-      url: new URL(`/downloads/android/${PREVIEW_FILE}`, distribution.publicUrl).href,
+      url: `${downloadBase(distribution)}/${PREVIEW_FILE}`,
       bytes: metadata.size
     };
   } catch {
@@ -81,13 +98,14 @@ export async function readAndroidRelease(
   const publicOrigin = new URL(distribution.publicUrl).origin;
   const apkUrl = new URL(release.apk.url, `${publicOrigin}/downloads/android/manifest.json`);
   const fileName = basename(apkUrl.pathname);
+  const localUrl = `${publicOrigin}/downloads/android/${fileName}`;
+  const releaseUrl = `${downloadBase(distribution)}/${fileName}`;
   if (
-    apkUrl.origin !== publicOrigin ||
+    ![localUrl, releaseUrl].includes(apkUrl.href) ||
     apkUrl.username ||
     apkUrl.password ||
     apkUrl.search ||
     apkUrl.hash ||
-    apkUrl.pathname !== `/downloads/android/${fileName}` ||
     !APK_FILE_PATTERN.test(fileName)
   ) {
     throw new Error("Android release APK URL must use the configured public download origin.");
@@ -96,13 +114,14 @@ export async function readAndroidRelease(
   if (!apk.isFile() || apk.size !== release.apk.bytes) {
     throw new Error("Android release APK is missing or does not match the manifest size.");
   }
-  return release;
+  return { ...release, apk: { ...release.apk, url: releaseUrl } };
 }
 
 export function registerAndroidDistributionRoutes(
   app: FastifyInstance,
   distribution?: AndroidDistribution
 ) {
+  if (distribution) downloadBase(distribution);
   app.get("/.well-known/assetlinks.json", async (request, reply) => {
     let release: AndroidReleaseManifest | undefined;
     try {
@@ -152,7 +171,15 @@ export function registerAndroidDistributionRoutes(
       if (!release) return reply.code(404).send({ error: "Android release is not published." });
       const file = request.params.file;
       if (file === MANIFEST_FILE) {
-        return reply.header("cache-control", "no-cache").type("application/json").send(release);
+        // Existing Android updaters require same-origin URLs and reject HTTP redirects.
+        const localRelease = {
+          ...release,
+          apk: {
+            ...release.apk,
+            url: `${new URL(distribution!.publicUrl).origin}/downloads/android/${basename(new URL(release.apk.url).pathname)}`
+          }
+        };
+        return reply.header("cache-control", "no-cache").type("application/json").send(localRelease);
       }
       const publicOrigin = new URL(distribution!.publicUrl).origin;
       const apkFile = basename(

@@ -106,18 +106,28 @@ export function Brand() {
 }
 export function AuthLayout({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
   const { t } = useI18n();
+  const [appName, setAppName] = useState("Agent Device Cloud");
+  useEffect(() => {
+    let active = true;
+    apiRequest("/api/v1/auth/config").then(config => {
+      if (active && typeof config.appName === "string") setAppName(config.appName);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, []);
+  const label = appName === "Zioon Account" ? t("Zioon Account") : appName;
+  useEffect(() => { document.title = label; }, [label]);
   return (
     <div className="auth-layout">
       <header className="public-header">
-        <div className="brand" aria-label={t("Zioon Account")}>
+        <div className="brand" aria-label={label}>
           <CircleUserRound size={25} strokeWidth={1.5} aria-hidden="true" />
-          <span>{t("Zioon Account")}</span>
+          <span>{label}</span>
         </div>
         <LanguageSelector />
       </header>
       <main className={`login ${wide ? "consent" : ""}`}>{children}</main>
       <footer className="auth-footer">
-        <span>{t("Zioon · Unified account service")}</span>
+        <span>{label}</span>
         <WebsiteFiling />
       </footer>
     </div>

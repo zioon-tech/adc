@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { AdcClient } from "@adc/client";
 import { ADC_ORIGIN } from "./index.ts";
 
 export interface OAuthConnection {
@@ -14,13 +15,21 @@ export interface PendingConnection {
   redirectUri: string;
   clientId: string;
   expiresAt: number;
+  closeWorkspaces?: string[];
 }
 
 export interface OAuthState {
+  generation?: number;
   connection?: OAuthConnection;
   pending?: PendingConnection;
   selectedNodeId?: string;
   tasks?: unknown[];
+  workspaces?: {
+    sessions?: Record<string, { expiresAt: number; terminal?: boolean; target?: { connectionGeneration?: number } }>;
+    terminals?: Record<string, { workspaceSessionId: string }>;
+  };
+  serviceDelegations?: Array<{ id: string; resourceBindingId: string; revision: number;
+    connectionGeneration: number; createdAt: number; revoked?: boolean }>;
 }
 
 export interface PrivateState {
@@ -29,9 +38,24 @@ export interface PrivateState {
 }
 
 class ConnectionError extends Error {
-  constructor(readonly status: number) {
+  constructor(readonly status: number, readonly unsupportedWorkspaceScope = false) {
     super(`ADC connection request failed (${status}). Reconnect ADC.`);
   }
+}
+
+function activeWorkspaces(state: OAuthState, now: number) {
+  return Object.entries(state.workspaces?.sessions ?? {}).filter(([id, session]) =>
+    /^wss_[a-z0-9][a-z0-9_-]{15,127}$/.test(id) && session.expiresAt > now
+      && session.target?.connectionGeneration === (state.generation ?? 1));
+}
+
+export function workspaceConnectionImpact(state: OAuthState, now = Date.now()) {
+  const sessions = activeWorkspaces(state, now);
+  const terminals = new Set(Object.values(state.workspaces?.terminals ?? {}).map(t => t.workspaceSessionId));
+  return {
+    terminals: sessions.filter(([id, value]) => terminals.has(id) || value.terminal).length,
+    files: sessions.filter(([id, value]) => !terminals.has(id) && !value.terminal).length
+  };
 }
 
 export function principalKey(principal: any): string {
@@ -80,29 +104,62 @@ export class ScopedOAuthConnection {
       },
       body: body instanceof URLSearchParams ? body : JSON.stringify(body)
     });
-    if (!response.ok) throw new ConnectionError(response.status);
+    if (!response.ok) {
+      const error = await response.json().catch(() => ({})) as any;
+      throw new ConnectionError(response.status, response.status === 400 && error?.error === "invalid_scope"
+        && error?.error_description === "cannot request scope adc:workspace");
+    }
     return (await response.json()) as any;
   }
 
-  async begin(redirectUri: string, allowedOrigins: string[]) {
+  private assertCanChange(current: OAuthState, closeWorkspaces: boolean, expectedGeneration?: number) {
+    if (expectedGeneration !== undefined && expectedGeneration !== (current.generation ?? 1))
+      throw new Error("ADC 连接已变化，请刷新后重试。");
+    if (!current.connection) return;
+    const statuses = (current.tasks ?? []).map(task => (task as { status?: string } | null)?.status);
+    if (statuses.includes("unknown_outcome")) throw new Error("有任务的结果待确认，请先检查任务记录。");
+    if (statuses.some(s => s === "queued" || s === "running" || s === "approval_required"))
+      throw new Error("请先完成或取消未结束的任务。");
+    if (!closeWorkspaces && activeWorkspaces(current, this.now()).length)
+      throw new Error("当前连接还有打开的终端或文件，请确认后重试。");
+  }
+
+  async begin(redirectUri: string, allowedOrigins: string[], closeWorkspaces = false, expectedGeneration?: number) {
     const redirect = new URL(redirectUri);
+    const returnKeys = [...redirect.searchParams.keys()];
+    const validReturn = ["/", "/mobile/"].includes(redirect.pathname) && returnKeys.length <= 2
+      && new Set(returnKeys).size === returnKeys.length
+      && returnKeys.every(key => ["space", "zionSession"].includes(key)
+        && /^[A-Za-z0-9_.:%-]{1,768}$/.test(redirect.searchParams.get(key) ?? ""));
     if (
       !allowedOrigins.includes(redirect.origin) ||
       redirect.username ||
       redirect.password ||
       redirect.hash ||
-      redirect.search ||
+      (redirect.search && !validReturn) ||
       (redirect.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(redirect.hostname))
     )
       throw new Error("The ADC callback must use the authenticated Zion Workbench origin.");
-    const registration = await this.post("/api/auth/oauth2/register", {
+    const current = await this.store.read();
+    this.assertCanChange(current, closeWorkspaces, expectedGeneration);
+    const registrationInput = {
       client_name: "ADC for Zion",
       redirect_uris: [redirect.href],
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
-      scope: "adc:tools offline_access"
-    });
+      scope: "adc:tools adc:workspace offline_access"
+    };
+    let registration;
+    try {
+      registration = await this.post("/api/auth/oauth2/register", registrationInput);
+    } catch (error) {
+      // Older ADC services support model/tool execution but do not expose
+      // Workspace yet. Retry only this explicit, non-mutating scope rejection.
+      if (!(error instanceof ConnectionError) || !error.unsupportedWorkspaceScope) throw error;
+      registrationInput.scope = "adc:tools offline_access";
+      registration = await this.post("/api/auth/oauth2/register", registrationInput);
+    }
     if (typeof registration.client_id !== "string")
       throw new Error("Invalid ADC client registration.");
     const verifier = randomBytes(32).toString("base64url");
@@ -111,7 +168,8 @@ export class ScopedOAuthConnection {
       verifier,
       redirectUri: redirect.href,
       clientId: registration.client_id,
-      expiresAt: this.now() + 10 * 60_000
+      expiresAt: this.now() + 10 * 60_000,
+      ...(closeWorkspaces ? { closeWorkspaces: activeWorkspaces(current, this.now()).map(([id]) => id) } : {})
     };
     await this.store.write({ ...(await this.store.read()), pending });
     const url = new URL(`${this.origin}/api/auth/oauth2/authorize`);
@@ -119,7 +177,7 @@ export class ScopedOAuthConnection {
       client_id: pending.clientId,
       redirect_uri: pending.redirectUri,
       response_type: "code",
-      scope: "adc:tools offline_access",
+      scope: registrationInput.scope,
       resource: `${this.origin}/mcp`,
       state: pending.state,
       code_challenge: createHash("sha256").update(verifier).digest("base64url"),
@@ -133,6 +191,10 @@ export class ScopedOAuthConnection {
     const pending = current.pending;
     if (!pending || pending.expiresAt <= this.now() || pending.state !== state || !code)
       throw new Error("This ADC sign-in has expired or belongs to a different Zion user.");
+    const approved = Array.isArray(pending.closeWorkspaces) ? pending.closeWorkspaces : [];
+    this.assertCanChange(current, approved.length > 0);
+    if (activeWorkspaces(current, this.now()).some(([id]) => !approved.includes(id)))
+      throw new Error("登录期间又打开了终端或文件，请返回后重新确认。");
     // Consume state before exchanging the one-use code, including failure paths.
     const rest = { ...current };
     delete rest.pending;
@@ -148,11 +210,14 @@ export class ScopedOAuthConnection {
         resource: `${this.origin}/mcp`
       })
     );
+    const next = this.parseToken(token, pending.clientId);
+    const { workspaces: _workspaces, tasks: _tasks, selectedNodeId: _device, ...retained } = rest;
     await this.store.write({
-      ...rest,
-      connection: this.parseToken(token, pending.clientId)
+      ...retained,
+      generation: (current.generation ?? 1) + 1,
+      connection: next
     });
-    return { connected: true };
+    return { connected: true, ...await this.releasePrevious(current, next.clientId) };
   }
 
   private parseToken(token: any, clientId: string): OAuthConnection {
@@ -206,20 +271,52 @@ export class ScopedOAuthConnection {
     }
   }
 
-  async disconnect() {
-    const current = await this.store.read();
-    const connection = current.connection;
-    if (connection) {
-      await this.post(
+  // Cut over local state first; cleanup uses only the previous credential.
+  // A failed OAuth exchange therefore never closes the current workspace.
+  private async releasePrevious(previous: OAuthState, currentClientId?: string) {
+    const old = previous.connection;
+    if (!old) return {};
+    const sessions = activeWorkspaces(previous, this.now());
+    const deadline = AbortSignal.timeout(12_000);
+    const limitedFetch: typeof fetch = (input, options) => this.fetcher(input, {
+      ...options, redirect: "error", signal: AbortSignal.any([deadline, ...(options?.signal ? [options.signal] : [])])
+    });
+    let oldState: OAuthState = { connection: old };
+    const cleanup = new ScopedOAuthConnection({
+      read: async () => oldState, write: async state => { oldState = state; }
+    }, this.origin, limitedFetch, this.now);
+    let unclosedWorkspaces = sessions.length;
+    if (sessions.length) {
+      try {
+        const client = new AdcClient(this.origin, await cleanup.token(), limitedFetch);
+        let cursor = 0;
+        await Promise.all(Array.from({ length: Math.min(4, sessions.length) }, async () => {
+          while (!deadline.aborted && cursor < sessions.length) {
+            const [id] = sessions[cursor++]!;
+            try { await client.closeWorkspaceSession(id); unclosedWorkspaces--; }
+            catch { /* Keep the uncertain closure count; the ticket will expire. */ }
+          }
+        }));
+      } catch { /* Revoked or unreachable old connection. */ }
+    }
+    const credential = oldState.connection ?? old;
+    if (credential.clientId !== currentClientId) {
+      await cleanup.post(
         "/api/auth/oauth2/revoke",
         new URLSearchParams({
-          token: connection.refreshToken ?? connection.accessToken,
-          client_id: connection.clientId,
-          token_type_hint: connection.refreshToken ? "refresh_token" : "access_token"
+          token: credential.refreshToken ?? credential.accessToken,
+          client_id: credential.clientId,
+          token_type_hint: credential.refreshToken ? "refresh_token" : "access_token"
         })
       ).catch(() => {});
     }
-    await this.store.write({});
-    return { connected: false };
+    return unclosedWorkspaces ? { unclosedWorkspaces } : {};
+  }
+
+  async disconnect(closeWorkspaces = false, expectedGeneration?: number) {
+    const current = await this.store.read();
+    this.assertCanChange(current, closeWorkspaces, expectedGeneration);
+    await this.store.write({ generation: (current.generation ?? 1) + 1 });
+    return { connected: false, ...await this.releasePrevious(current) };
   }
 }

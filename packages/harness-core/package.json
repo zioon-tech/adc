@@ -8,6 +8,7 @@
     "@adc/client": "workspace:*",
     "@adc/mcp-adapter": "workspace:*",
     "@adc/protocol": "workspace:*",
+    "@adc/policy": "workspace:*",
     "@modelcontextprotocol/sdk": "^1.30.1"
   }
 }

@@ -6,6 +6,11 @@ export function safeAuthReturnTo(value: string | null) {
   if (url.origin !== "https://auth.invalid" || url.hash) return undefined;
   if (/^\/invitations\/[A-Za-z0-9_-]{1,256}$/.test(url.pathname) && !url.search && value === url.pathname)
     return value;
+  if (/^\/workspace-consent\/wsc_[a-f0-9]{48}$/.test(url.pathname)
+    && !url.search && value === url.pathname) return value;
+  if (url.pathname === "/api/auth/oauth2/authorize" && value === url.pathname + url.search
+    && ["client_id", "redirect_uri", "state", "code_challenge"].every(key => url.searchParams.has(key))
+    && url.searchParams.get("response_type") === "code") return value;
   if (!["/cli-login", "/api/v1/zioon/authorize", "/api/v1/zioon/restart", "/api/v1/zioon/verify", "/api/v1/zioon/product-return"].includes(url.pathname)
     || !url.search || value !== url.pathname + url.search) return undefined;
   return value;

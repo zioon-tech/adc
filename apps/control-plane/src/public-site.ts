@@ -148,6 +148,12 @@ export class PublicSite {
     const tracking = analyticsConfigurationTag(analytics);
     const html = (accountRoutes.has(normalized) ? accountTemplate(template) : template)
       .replaceAll(publicOriginPlaceholder, origin)
+      .replaceAll(
+        "__ADC_DOWNLOAD_BASE__",
+        origin === "https://adc.zioon.tech"
+          ? "https://downloads.zioon.tech/adc"
+          : `${origin}/downloads`
+      )
       .replace("</head>", tracking ? `    ${tracking}\n  </head>` : "</head>");
     return { html, isPublic };
   }
@@ -218,10 +224,14 @@ export class PublicSite {
   }
 
   llmsFull(origin: string): string {
-    return (this.manifest?.llmsFull ?? this.llms(origin)).replaceAll(
-      publicOriginPlaceholder,
-      origin
-    );
+    return (this.manifest?.llmsFull ?? this.llms(origin))
+      .replaceAll(publicOriginPlaceholder, origin)
+      .replaceAll(
+        "__ADC_DOWNLOAD_BASE__",
+        origin === "https://adc.zioon.tech"
+          ? "https://downloads.zioon.tech/adc"
+          : `${origin}/downloads`
+      );
   }
 
   feed(origin: string): string {

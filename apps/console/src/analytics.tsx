@@ -229,8 +229,9 @@ export function AnalyticsEffects() {
       upsertCanonical(canonical);
     } else {
       const account = accountRoutes.has(pathname);
-      document.title = account ? t("Zioon Account") : `${SITE_NAME} · Console`;
-      const description = account
+      const hostedAccount = account && !!document.querySelector('meta[name="zioon-account-app"]');
+      document.title = hostedAccount ? t("Zioon Account") : `${SITE_NAME} · Console`;
+      const description = hostedAccount
         ? t("One account for all Zioon services.")
         : "Private device infrastructure for AI agents.";
       upsertMeta('meta[name="description"]', { name: "description", content: description });
@@ -247,7 +248,7 @@ export function AnalyticsEffects() {
     }
     upsertMeta('meta[name="application-name"]', {
       name: "application-name",
-      content: accountRoutes.has(pathname) ? t("Zioon Account") : SITE_NAME
+      content: document.querySelector('meta[name="zioon-account-app"]') ? t("Zioon Account") : SITE_NAME
     });
     const icon = document.head.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (icon) icon.href = accountRoutes.has(pathname) ? "/account-favicon.svg" : "/favicon.svg";

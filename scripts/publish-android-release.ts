@@ -135,10 +135,10 @@ if (
   downloadUrl.password ||
   downloadUrl.search ||
   downloadUrl.hash ||
-  downloadUrl.pathname.replace(/\/$/, "") !== "/downloads/android"
+  !["/downloads/android", "/adc/android"].includes(downloadUrl.pathname.replace(/\/$/, ""))
 ) {
   throw new Error(
-    "--download-url must be an HTTPS /downloads/android URL without credentials, query or fragment."
+    "--download-url must be an HTTPS /downloads/android or /adc/android URL without credentials, query or fragment."
   );
 }
 

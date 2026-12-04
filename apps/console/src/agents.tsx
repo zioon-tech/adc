@@ -1064,7 +1064,9 @@ export function GrantForm({
   );
 }
 
-export function OAuthConsent({ request, teamSelected = false }: { request: Request; teamSelected?: boolean }) {
+export function OAuthConsent({ request, teamSelected = false, accountName, onSwitchAccount }: {
+  request: Request; teamSelected?: boolean; accountName?: string; onSwitchAccount?: () => Promise<void>;
+}) {
   const { t } = useI18n();
   const location = useLocation();
   const clientId = new URLSearchParams(location.search).get("client_id") ?? "";
@@ -1074,6 +1076,13 @@ export function OAuthConsent({ request, teamSelected = false }: { request: Reque
     [error, setError] = useState("");
   const [busy, setBusy] = useState(false),
     [loaded, setLoaded] = useState(false);
+  const [revision, setRevision] = useState(0), [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<Grant>();
+  useEffect(() => {
+    const refresh = () => setRevision(value => value + 1);
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
   const [resources, setResources] = useState<{
     projects: Project[];
     nodes: NodeRecord[];
@@ -1111,7 +1120,7 @@ export function OAuthConsent({ request, teamSelected = false }: { request: Reque
     return () => {
       active = false;
     };
-  }, [request, clientId]);
+  }, [request, clientId, teamSelected, revision]);
   const grant = grants.find((grant) => grant.grantId === selected);
   const decide = async (accept: boolean) => {
     setBusy(true);
@@ -1141,6 +1150,12 @@ export function OAuthConsent({ request, teamSelected = false }: { request: Reque
       <p className="description">
         {t("Choose the access this application will receive. You can disconnect it at any time.")}
       </p>
+      {onSwitchAccount ? <p className="hint">
+        {accountName} · <button className="link-button" disabled={busy} onClick={async () => {
+          setBusy(true);
+          try { await onSwitchAccount(); } catch (error) { setError((error as Error).message); setBusy(false); }
+        }}>{t("Use a different account")}</button>
+      </p> : null}
       {error ? (
         <p className="form-error" role="alert">
           {error}
@@ -1157,6 +1172,26 @@ export function OAuthConsent({ request, teamSelected = false }: { request: Reque
           ))}
         </select>
       </label>
+      <div className="row-actions">
+        <button className="secondary" disabled={busy || !loaded} onClick={() => { setEditing(undefined); setCreating(true); }}>
+          {t("Add authorization")}
+        </button>
+        <button className="secondary" disabled={busy || !grant} onClick={() => { setCreating(false); setEditing(grant); }}>
+          {t("Edit authorization")}
+        </button>
+        <button className="secondary" disabled={busy} onClick={() => setRevision(value => value + 1)}>
+          {t("Refresh authorizations")}
+        </button>
+      </div>
+      {creating || editing ? <GrantForm key={editing?.grantId || "oauth-new"} request={request}
+        projects={resources.projects} nodes={resources.nodes}
+        {...(editing ? { initial: editing } : {})}
+        onError={setError}
+        onClose={() => { setCreating(false); setEditing(undefined); }}
+        onCreated={() => {
+          setCreating(false); setEditing(undefined); setSelected("");
+          setRevision(value => value + 1);
+        }} /> : null}
       {grant ? (
         <div className="card">
           <h2>{grant.name}</h2>
@@ -1209,10 +1244,7 @@ export function OAuthConsent({ request, teamSelected = false }: { request: Reque
       ) : null}
       {loaded && !grants.length ? (
         <p className="description">
-          <Link to="/app/agents" target="_blank" rel="noopener noreferrer">
-            {t("Authorize an agent")}
-          </Link>{" "}
-          {t("in a new tab, then reload this page.")}
+          {t("Add an authorization, then choose it to continue connecting.")}
         </p>
       ) : null}
       <div className="row-actions form-actions">

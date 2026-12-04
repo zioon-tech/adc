@@ -65,8 +65,11 @@ export function registerAccountRoutes(
     if (!grant || grant.accountId !== actor.accountId || grant.revokedAt) {
       throw new ProtocolError("denied", "Agent authorization is unavailable.", false);
     }
+    const accountName = !actor.credentialId ? await identity.accountName?.(actor.accountId) : undefined;
     return {
       kind: "agent",
+      credentialKind: actor.credentialId ? "agent" : "oauth",
+      ...(accountName ? { accountName } : {}),
       context: grantContext(grant, await nodesFor(grant)),
       grant
     };

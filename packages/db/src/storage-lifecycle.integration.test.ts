@@ -160,6 +160,97 @@ async function fixture(kind: "memory" | "postgres", overrides = {}) {
 
 for (const kind of ["memory", "postgres"] as const) {
   describe(`storage lifecycle (${kind})`, () => {
+    it("retires explicitly consumed inputs and approval copies after grace, retaining replay identity", async () => {
+      const { store, queue, finish, auditFor } = await fixture(kind);
+      const record = await queue(true);
+      const receipt = await finish(record);
+      await store.putApproval({
+        approvalId: createId("dsp"),
+        accountId: record.invocation.accountId,
+        invocation: record.invocation,
+        nodeId: record.nodeId,
+        placementReason: "test",
+        policyDecision: record.policyDecision,
+        status: "approved",
+        createdAt: epoch.toISOString(),
+        resolvedAt: epoch.toISOString(),
+        expiresAt: later(hour).toISOString()
+      });
+      const before = (await store.storageUsage(epoch)).temporaryBytes;
+      expect(await store.acknowledgeResult(record.invocation.invocationId, epoch, true)).toBe(true);
+      await store.acknowledgeResult(record.invocation.invocationId, later(5 * 60_000), true);
+      await store.maintainStorage(later(policy.deliveryGraceMs - 1));
+      expect((await store.getDispatchById(record.dispatchId))?.invocation.args).toHaveProperty(
+        "content"
+      );
+      expect(
+        (await store.storageUsage(later(policy.deliveryGraceMs))).expiredBytes
+      ).toBeGreaterThan(0);
+      await store.maintainStorage(later(policy.deliveryGraceMs));
+      const retired = await store.getDispatchById(record.dispatchId);
+      expect(retired?.invocation.args).not.toHaveProperty("content");
+      expect(retired?.receipt).toEqual(receipt);
+      expect(
+        (await store.getApprovalByInvocation(record.invocation.invocationId))?.invocation.args
+      ).not.toHaveProperty("content");
+      expect((await store.storageUsage(later(policy.deliveryGraceMs))).temporaryBytes).toBeLessThan(
+        before
+      );
+      expect(
+        (await store.enqueue({ ...record, dispatchId: createId("dsp") }, auditFor(record)))
+          .dispatchId
+      ).toBe(record.dispatchId);
+      await expect(
+        store.enqueue(
+          {
+            ...record,
+            invocation: {
+              ...record.invocation,
+              args: { ...(record.invocation.args as object), content: "different" }
+            }
+          },
+          auditFor(record)
+        )
+      ).rejects.toThrow();
+      expect(await store.claim(record.nodeId, later(hour), hour)).toBeUndefined();
+    });
+    it("leaves inputs on the fallback deadline for output-only acknowledgements and unknown outcomes", async () => {
+      const { store, queue, finish } = await fixture(kind);
+      const ordinary = await queue(true);
+      await finish(ordinary);
+      await store.acknowledgeResult(ordinary.invocation.invocationId, epoch);
+      const uncertain = await queue(true);
+      await finish(uncertain, "uncertain", "unknown_outcome");
+      expect(await store.acknowledgeResult(uncertain.invocation.invocationId, epoch, true)).toBe(
+        false
+      );
+      const active = await queue(true);
+      expect(await store.acknowledgeResult(active.invocation.invocationId, epoch, true)).toBe(
+        false
+      );
+      await store.maintainStorage(later(hour));
+      for (const record of [ordinary, uncertain, active])
+        expect((await store.getDispatchById(record.dispatchId))?.invocation.args).toHaveProperty(
+          "content"
+        );
+    });
+    it("accepts input consumption even after the output has already expired", async () => {
+      const { store, queue, finish } = await fixture(kind);
+      const record = await queue(true);
+      await finish(record, "large".repeat(20000));
+      await store.maintainStorage(later(day));
+      expect((await store.getDispatchById(record.dispatchId))?.result?.output).toHaveProperty(
+        "contentRetired",
+        true
+      );
+      expect(await store.acknowledgeResult(record.invocation.invocationId, later(day), true)).toBe(
+        true
+      );
+      await store.maintainStorage(later(day + policy.deliveryGraceMs));
+      expect((await store.getDispatchById(record.dispatchId))?.invocation.args).not.toHaveProperty(
+        "content"
+      );
+    });
     it("starts grace only after acknowledgment and does not extend it on duplicate acknowledgments", async () => {
       const { store, queue, finish } = await fixture(kind);
       const record = await queue();

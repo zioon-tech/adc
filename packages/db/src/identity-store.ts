@@ -63,6 +63,11 @@ function ownerPat(row: Record<string, any>): OwnerPat {
 export class IdentityStore {
   constructor(readonly pool: Pool) {}
 
+  async accountName(accountId: string): Promise<string | undefined> {
+    const result = await this.pool.query("SELECT name FROM adc_accounts WHERE account_id = $1", [accountId]);
+    return result.rows[0]?.name ?? undefined;
+  }
+
   async userForAccount(accountId: string): Promise<string | undefined> {
     const result = await this.pool.query(
       "SELECT user_id FROM adc_accounts WHERE account_id = $1 AND kind = 'personal'", [accountId]

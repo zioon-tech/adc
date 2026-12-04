@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { windowsInstallCommand } from "../../../packages/client/src/install-command.ts";
 import type { NodeRecord } from "./main.tsx";
 import type { Request } from "./auth-ui.tsx";
 import { Dialog } from "./dialog.tsx";
@@ -15,10 +16,9 @@ export function ConnectorUpdate({ node, request, onClose }: { node: NodeRecord; 
     return () => { active = false; };
   }, [request]);
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-  const psQuote = (value: string) => `'${value.replaceAll("'", "''")}'`;
   const command = installation?.available && installation.downloadUrl && installation.installerUrl
     ? node.platform === "win32" && installation.windowsInstallerUrl
-      ? `$p=Join-Path $env:TEMP ('adc-update-'+[guid]::NewGuid().ToString('N')+'.ps1'); Invoke-WebRequest -UseBasicParsing -Uri ${psQuote(installation.windowsInstallerUrl)} -OutFile $p; & powershell -NoProfile -ExecutionPolicy Bypass -File $p -DownloadUrl ${psQuote(installation.downloadUrl)}; Remove-Item $p -Force`
+      ? windowsInstallCommand(installation.windowsInstallerUrl, { downloadUrl: installation.downloadUrl })
       : `curl -fsSL ${quote(installation.installerUrl)} | sh -s -- --download-url ${quote(installation.downloadUrl)}`
     : undefined;
   return <Dialog title={t("Update Connector")} onClose={onClose}>

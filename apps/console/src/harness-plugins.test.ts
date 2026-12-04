@@ -10,6 +10,7 @@ import {
 import { LocaleProvider, type Locale } from "./i18n.tsx";
 
 const origin = "https://adc.zioon.tech";
+const downloads = "https://downloads.zioon.tech/adc";
 function render(component: ReturnType<typeof createElement>, locale: Locale = "en") {
   return renderToStaticMarkup(
     createElement(LocaleProvider, { initialLocale: locale, children: component })
@@ -34,7 +35,7 @@ describe("plugin installation guide", () => {
         new Set([...html.matchAll(/aria-controls="([^"]+)"/g)].map((match) => match[1])).size
       ).toBe(1);
       expect(html).toContain(locale === "en" ? "Your Agent" : "你的 Agent");
-      expect(html).toContain("/downloads/plugins/index.json");
+      expect(html).toContain(`${downloads}/plugins/index.json`);
       expect(html).toContain('href="#skill"');
     }
   );
@@ -45,10 +46,10 @@ describe("plugin installation guide", () => {
       const html = installation(host);
       const firstDownload = html.match(/href="([^"]+)" download/);
       expect(firstDownload![1]).toBe(
-        `${origin}/downloads/plugins/agent-device-cloud-marketplace.zip`
+        `${downloads}/plugins/agent-device-cloud-marketplace.zip`
       );
       expect(html).toContain("adc-plugins");
-      expect(html).toContain(`${origin}/downloads/plugins/agent-device-cloud-${host}.zip`);
+      expect(html).toContain(`${downloads}/plugins/agent-device-cloud-${host}.zip`);
     }
   );
 
@@ -57,7 +58,7 @@ describe("plugin installation guide", () => {
     (host) => {
       const html = installation(host);
       const firstDownload = html.match(/href="([^"]+)" download/);
-      expect(firstDownload![1]).toBe(`${origin}/downloads/plugins/agent-device-cloud-${host}.zip`);
+      expect(firstDownload![1]).toBe(`${downloads}/plugins/agent-device-cloud-${host}.zip`);
       expect(html).toContain(`/absolute/path/adc-${host}`);
       expect(html).not.toContain(`/absolute/path/adc-plugins/packages/${host}`);
       expect(html).toContain('aria-label="Copy content"');
@@ -68,7 +69,7 @@ describe("plugin installation guide", () => {
   it("uses the HTTPS Cline installer with its embedded onboarding command", () => {
     const html = installation("cline");
     expect(html).toContain(
-      `cline plugin install ${origin}/downloads/plugins/agent-device-cloud-cline.mjs`
+      `cline plugin install ${downloads}/plugins/agent-device-cloud-cline.mjs`
     );
     expect(html).toContain("/adc setup");
     expect(html).toContain("SDK/CLI/Kanban");

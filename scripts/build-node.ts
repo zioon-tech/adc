@@ -15,6 +15,8 @@ import { dirname, resolve } from "node:path";
 import { build } from "esbuild";
 import { unzipSync, zipSync, type Zippable } from "fflate";
 import { releaseManifests } from "./release-manifest.ts";
+import { nativeTerminalAssets } from "./native-terminal-assets.ts";
+import { windowsBackgroundAssets } from "./windows-background-assets.ts";
 
 const root = resolve(import.meta.dirname, "..");
 let output = resolve(root, "dist/node");
@@ -77,11 +79,14 @@ async function zipEntries(directory: string, parts: string[] = []): Promise<Zipp
 }
 
 try {
+  const terminalAssets = await nativeTerminalAssets(root, targets);
+  const backgroundAssets = await windowsBackgroundAssets(root, staging, targets);
   const bundled = await build({
     absWorkingDir: root,
     entryPoints: {
       adc: "apps/cli/src/main.ts", "adc-node": "apps/node/src/main.ts",
-      "collaboration-worker": "apps/node/src/collaboration-worker.ts"
+      "collaboration-worker": "apps/node/src/collaboration-worker.ts",
+      "native-terminal-worker": "apps/node/src/native-terminal-worker.ts"
     },
     outdir: resolve(staging, "lib"),
     outExtension: { ".js": ".mjs" },
@@ -91,6 +96,7 @@ try {
     target: "node24",
     sourcemap: false,
     metafile: true,
+    external: ["node-pty"],
     legalComments: "eof",
     define: { "process.env.ADC_BUILD_VERSION": JSON.stringify(version) },
     banner: {
@@ -99,6 +105,8 @@ try {
   });
   const licenseDirectory = resolve(staging, "licenses");
   await mkdir(licenseDirectory);
+  await terminalAssets.copyLicenses(licenseDirectory);
+  await backgroundAssets?.copyLicense(licenseDirectory);
   const packages = new Set<string>();
   for (const input of Object.keys(bundled.metafile.inputs)) {
     if (!input.includes("node_modules/")) continue;
@@ -120,7 +128,8 @@ try {
       directory = dirname(directory);
     }
   }
-  const notices: string[] = [];
+  const notices: string[] = ["node-pty 1.1.0: MIT (includes winpty)",
+    ...(backgroundAssets ? ["Windows background host: Go runtime, BSD-3-Clause (see licenses/Go-LICENSE)"] : [])];
   for (const directory of packages) {
     const pkg = JSON.parse(await readFile(resolve(directory, "package.json"), "utf8")) as {
       name: string;
@@ -142,7 +151,9 @@ try {
     `Bundled Node.js ${runtime.version}: see licenses/Node-LICENSE\n\n${notices.sort().join("\n")}\n`
   );
   const buildHash = createHash("sha256").update(JSON.stringify(runtime));
-  for (const name of ["adc.mjs", "adc-node.mjs", "collaboration-worker.mjs"]) {
+  buildHash.update(terminalAssets.digest);
+  if (backgroundAssets) buildHash.update(backgroundAssets.digest);
+  for (const name of ["adc.mjs", "adc-node.mjs", "collaboration-worker.mjs", "native-terminal-worker.mjs"]) {
     buildHash.update(name);
     buildHash.update(await readFile(resolve(staging, "lib", name)));
   }
@@ -198,6 +209,8 @@ try {
       ]);
     }
     await cp(resolve(staging, "lib"), resolve(payload, "lib"), { recursive: true });
+    await terminalAssets.copyTo(payload, target);
+    if (target.startsWith("win32-")) await backgroundAssets?.copyTo(payload);
     await cp(licenseDirectory, resolve(payload, "licenses"), { recursive: true });
     await cp(resolve(payload, "runtime/LICENSE"), resolve(payload, "licenses/Node-LICENSE"));
     await cp(

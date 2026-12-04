@@ -225,7 +225,7 @@ describe("public signup and CLI authentication over HTTP", () => {
     expect(windowsInstall).toMatchObject({
       schemaVersion: "0.1",
       platform: "windows",
-      installCommand: expect.stringContaining("Invoke-WebRequest"),
+      installCommand: expect.stringContaining("Invoke-RestMethod"),
       target: {
         platform: "windows",
         installerShell: "powershell",
@@ -234,6 +234,8 @@ describe("public signup and CLI authentication over HTTP", () => {
       warnings: []
     });
     expect(windowsInstall.installCommand).toContain("install.ps1");
+    expect(windowsInstall.installCommand).toContain("[scriptblock]::Create");
+    expect(windowsInstall.installCommand).not.toContain("powershell.exe");
     expect(windowsInstall.installCommand).not.toContain("curl");
     const pairing = await command(["node", "pairing-code", "--json"]);
     const keys = generateNodeKeyPair();

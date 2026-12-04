@@ -153,15 +153,29 @@ export class MemoryStore implements Store {
       global + bytes <= this.retention.globalBytes && account + bytes <= this.retention.accountBytes
     );
   }
-  async acknowledgeResult(invocationId: string, now: Date): Promise<void> {
+  async acknowledgeResult(invocationId: string, now: Date, retireInput = false): Promise<boolean> {
     const id = this.dispatchByInvocation.get(invocationId);
+    const dispatch = id ? this.dispatches.get(id) : undefined;
+    if (!dispatch || !terminalStatuses.has(dispatch.status)) return false;
+    const inputAccepted = retireInput && dispatch.status !== "unknown_outcome";
+    if (inputAccepted) {
+      dispatch.inputConsumedAt ??= now.toISOString();
+      dispatch.inputExpiresAt = new Date(
+        Math.min(
+          Date.parse(dispatch.inputExpiresAt ?? "9999-01-01"),
+          Date.parse(dispatch.updatedAt) + this.retention.detailTtlMs,
+          Date.parse(dispatch.inputConsumedAt) + this.retention.deliveryGraceMs
+        )
+      ).toISOString();
+    }
     const body = id ? this.resultStorage.get(id) : undefined;
-    if (!body || body.retiredAt) return;
+    if (!body || body.retiredAt) return inputAccepted;
     body.consumedAt ??= now.toISOString();
     body.expiresAt = new Date(
       Math.min(Date.parse(body.expiresAt), now.getTime() + this.retention.deliveryGraceMs)
     ).toISOString();
     this.dispatches.get(id!)!.resultExpiresAt = body.expiresAt;
+    return inputAccepted;
   }
   async acknowledgeArtifact(artifactId: string, now: Date): Promise<void> {
     const artifact = this.artifacts.get(artifactId);
@@ -205,7 +219,12 @@ export class MemoryStore implements Store {
       add(
         dispatch.detailsRetiredAt ? 0 : jsonBytes(dispatch.invocation.args),
         !dispatch.detailsRetiredAt && terminalStatuses.has(dispatch.status)
-          ? new Date(Date.parse(dispatch.updatedAt) + this.retention.detailTtlMs).toISOString()
+          ? new Date(
+              Math.min(
+                Date.parse(dispatch.inputExpiresAt ?? "9999-01-01"),
+                Date.parse(dispatch.updatedAt) + this.retention.detailTtlMs
+              )
+            ).toISOString()
           : undefined
       );
     for (const approval of this.approvals.values()) {
@@ -248,7 +267,12 @@ export class MemoryStore implements Store {
       }
       if (
         !dispatch.detailsRetiredAt &&
-        Date.parse(dispatch.updatedAt) + this.retention.detailTtlMs <= now.getTime() &&
+        Math.min(
+          dispatch.status === "unknown_outcome"
+            ? Infinity
+            : Date.parse(dispatch.inputExpiresAt ?? "9999-01-01"),
+          Date.parse(dispatch.updatedAt) + this.retention.detailTtlMs
+        ) <= now.getTime() &&
         result.details < this.retention.batchSize
       ) {
         this.inputHashes.set(dispatch.dispatchId, invocationInputHash(dispatch.invocation));
@@ -282,8 +306,12 @@ export class MemoryStore implements Store {
         this.retiredApprovals.has(approval.approvalId) ||
         approvalsRetired >= this.retention.batchSize ||
         (id && !terminalStatuses.has(this.dispatches.get(id)!.status)) ||
-        Date.parse(approval.resolvedAt ?? approval.expiresAt) + this.retention.detailTtlMs >
-          now.getTime()
+        Math.min(
+          id && this.dispatches.get(id)!.status !== "unknown_outcome"
+            ? Date.parse(this.dispatches.get(id)!.inputExpiresAt ?? "9999-01-01")
+            : Infinity,
+          Date.parse(approval.resolvedAt ?? approval.expiresAt) + this.retention.detailTtlMs
+        ) > now.getTime()
       )
         continue;
       approval.invocation.args = Object.fromEntries(

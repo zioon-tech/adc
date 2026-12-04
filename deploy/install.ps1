@@ -58,8 +58,56 @@ function Write-Utf8([string]$Path, [string]$Content) {
   [IO.File]::WriteAllText($Path, $Content, [Text.UTF8Encoding]::new($false))
 }
 
+function Set-ReleasePointer([string]$Directory, [string]$Release) {
+  $Current = Join-Path $Directory "current.txt"
+  $Next = Join-Path $Directory (".current.next." + [Guid]::NewGuid().ToString("N"))
+  $Backup = "$Next.backup"
+  $Committed = $false
+  try {
+    Write-Utf8 $Next $Release
+    if (Test-Path -LiteralPath $Current) {
+      # PowerShell converts $null to "" for a .NET string argument. File.Replace
+      # rejects an empty backup path, so always supply a real sibling path.
+      [IO.File]::Replace($Next, $Current, $Backup)
+    } else {
+      [IO.File]::Move($Next, $Current)
+    }
+    $Committed = $true
+  } finally {
+    Remove-Item -LiteralPath $Next -Force -ErrorAction SilentlyContinue
+    if ($Committed) {
+      Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+    }
+  }
+}
+
 function Escape-Cmd([string]$Value) {
   return $Value.Replace("%", "%%")
+}
+
+function Test-ReleasePayload([string]$Expected, [string]$Installed) {
+  foreach ($File in [IO.Directory]::EnumerateFiles($Expected, "*", [IO.SearchOption]::AllDirectories)) {
+    $Relative = $File.Substring($Expected.Length).TrimStart([IO.Path]::DirectorySeparatorChar)
+    $Target = Join-Path $Installed $Relative
+    if (-not (Test-Path -LiteralPath $Target -PathType Leaf)) { return $false }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $File).Hash -ne
+        (Get-FileHash -Algorithm SHA256 -LiteralPath $Target).Hash) { return $false }
+  }
+  return $true
+}
+
+function Move-ReleasePayload([string]$Source, [string]$Destination) {
+  for ($Attempt = 0; ; $Attempt++) {
+    try {
+      # Directory.Move renames the whole tree; Move-Item can leave a partial release.
+      [IO.Directory]::Move($Source, $Destination)
+      return
+    } catch {
+      $ErrorCode = $_.Exception.GetBaseException().HResult -band 0xFFFF
+      if ($ErrorCode -notin @(32, 33) -or $Attempt -ge 5) { throw }
+      Start-Sleep -Milliseconds 200
+    }
+  }
 }
 
 $DefaultDownloadUrl = @ADC_DOWNLOAD_URL@
@@ -177,7 +225,26 @@ try {
 
   $Payload = Join-Path $Temporary "payload"
   Expand-Archive -LiteralPath $ArchivePath -DestinationPath $Payload
-  $Runtime = Join-Path $Payload "runtime\bin\node.exe"
+
+  # Finish every directory move before running node.exe. Windows can retain an
+  # executable handle briefly after exit, including during antivirus scanning.
+  $ReleaseName = [IO.Path]::GetFileNameWithoutExtension($Archive.File)
+  $ReleasesDir = Join-Path $InstallDir "releases"
+  $ReleaseDir = Join-Path $ReleasesDir $ReleaseName
+  [IO.Directory]::CreateDirectory($ReleasesDir) | Out-Null
+  if ((Test-Path -LiteralPath $ReleaseDir) -and
+      (Test-ReleasePayload $Payload $ReleaseDir)) {
+    Remove-Item -LiteralPath $Payload -Recurse -Force
+  } else {
+    if (Test-Path -LiteralPath $ReleaseDir) {
+      # Preserve a running or incomplete older directory; install a complete copy.
+      $ReleaseName += "-" + [Guid]::NewGuid().ToString("N")
+      $ReleaseDir = Join-Path $ReleasesDir $ReleaseName
+    }
+    Move-ReleasePayload $Payload $ReleaseDir
+  }
+
+  $Runtime = Join-Path $ReleaseDir "runtime\bin\node.exe"
   & $Runtime "--version" | Out-Null
   if ($LASTEXITCODE -ne 0) {
     Fail "Bundled runtime cannot run on this operating system."
@@ -186,33 +253,6 @@ try {
   $env:ADC_INSTALL_DIR = $InstallDir
   $env:ADC_BIN_DIR = $BinDir
   $env:ADC_NODE_CONFIG = $ConfigPath
-  $SetupArgs = @((Join-Path $Payload "lib\adc-node.mjs"), "setup")
-  if (-not (Test-Path -LiteralPath $ConfigPath)) {
-    if ($Url) { $SetupArgs += @("--url", $Url) }
-    if ($Code) { $SetupArgs += @("--code", $Code) }
-    if ($Label) { $SetupArgs += @("--label", $Label) }
-    if ($RootPath) { $SetupArgs += @("--root-path", $RootPath) }
-    if ($RootId) { $SetupArgs += @("--root-id", $RootId) }
-    if ($Access) { $SetupArgs += @("--access", $Access) }
-    if ($ReadOnly) { $SetupArgs += "--read-only" }
-  }
-  if (-not $CliOnly) {
-    $SetupArgs += "--no-service"
-    & $Runtime @SetupArgs
-    if ($LASTEXITCODE -ne 0) {
-      Fail "Device setup failed. Existing release was preserved."
-    }
-  }
-
-  $ReleaseName = [IO.Path]::GetFileNameWithoutExtension($Archive.File)
-  $ReleasesDir = Join-Path $InstallDir "releases"
-  $ReleaseDir = Join-Path $ReleasesDir $ReleaseName
-  [IO.Directory]::CreateDirectory($ReleasesDir) | Out-Null
-  if (Test-Path -LiteralPath $ReleaseDir) {
-    Remove-Item -LiteralPath $Payload -Recurse -Force
-  } else {
-    Move-Item -LiteralPath $Payload -Destination $ReleaseDir
-  }
 
   $CurrentPath = Join-Path $InstallDir "current.txt"
   $PreviousRelease = if (Test-Path -LiteralPath $CurrentPath) {
@@ -220,13 +260,7 @@ try {
   } else {
     ""
   }
-  $NextPath = Join-Path $InstallDir ".current.next"
-  Write-Utf8 $NextPath $ReleaseName
-  if (Test-Path -LiteralPath $CurrentPath) {
-    [IO.File]::Replace($NextPath, $CurrentPath, $null)
-  } else {
-    Move-Item -LiteralPath $NextPath -Destination $CurrentPath
-  }
+  Set-ReleasePointer $InstallDir $ReleaseName
 
   $EscapedInstall = Escape-Cmd $InstallDir
   $EscapedBin = Escape-Cmd $BinDir
@@ -254,20 +288,10 @@ try {
     Write-Utf8 (Join-Path $BinDir "$Name.cmd") $Content
   }
 
-  if (-not $NoService -and -not $CliOnly) {
-    & (Join-Path $BinDir "adc-node.cmd") "setup"
-    if ($LASTEXITCODE -ne 0) {
-      if ($PreviousRelease) {
-        Write-Utf8 $NextPath $PreviousRelease
-        [IO.File]::Replace($NextPath, $CurrentPath, $null)
-        & (Join-Path $BinDir "adc-node.cmd") "setup" | Out-Null
-      }
-      Fail "Connector restart failed. The previous release was restored."
-    }
+  $ProcessEntries = @($env:Path -split ";" | Where-Object { $_ })
+  if ($ProcessEntries -notcontains $BinDir) {
+    $env:Path = (($ProcessEntries + $BinDir) -join ";")
   }
-
-  Write-Host ""
-  Write-Host "Installed: $(Join-Path $BinDir 'adc.cmd')"
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if ([string]::IsNullOrEmpty($UserPath)) { $UserPath = "" }
   $UserEntries = @($UserPath -split ";" | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -275,17 +299,44 @@ try {
     try {
       [Environment]::SetEnvironmentVariable("Path", (($UserEntries + $BinDir) -join ";"), "User")
       Write-Utf8 (Join-Path $InstallDir ".adc-managed-user-path") "$BinDir`n"
-      Add-Type -Namespace AdcNative -Name PathBroadcast -MemberDefinition @"
+      if (-not ("AdcNative.PathBroadcast" -as [type])) {
+        Add-Type -Namespace AdcNative -Name PathBroadcast -MemberDefinition @"
 [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
 public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 "@
+      }
       $BroadcastResult = [UIntPtr]::Zero
       [AdcNative.PathBroadcast]::SendMessageTimeout([IntPtr]0xFFFF, 0x1A, [UIntPtr]::Zero, "Environment", 2, 5000, [ref]$BroadcastResult) | Out-Null
-      Write-Host "Added to user PATH: $BinDir (open a new terminal for adc / adc-node)"
     } catch {
-      Write-Host "Add this directory to your user PATH: $BinDir"
+      Write-Host "Could not update the user PATH. Commands work in this terminal; add $BinDir to PATH for future terminals."
     }
   }
+
+  if (-not $CliOnly) {
+    $SetupArgs = @("setup")
+    if ($Url) { $SetupArgs += @("--url", $Url) }
+    if ($Code) { $SetupArgs += @("--code", $Code) }
+    if ($Label) { $SetupArgs += @("--label", $Label) }
+    if ($RootPath) { $SetupArgs += @("--root-path", $RootPath) }
+    if ($RootId) { $SetupArgs += @("--root-id", $RootId) }
+    if ($Access) { $SetupArgs += @("--access", $Access) }
+    if ($ReadOnly) { $SetupArgs += "--read-only" }
+    if ($NoService) { $SetupArgs += "--no-service" }
+    & (Join-Path $BinDir "adc-node.cmd") @SetupArgs
+    if ($LASTEXITCODE -ne 0) {
+      if ($PreviousRelease) {
+        Set-ReleasePointer $InstallDir $PreviousRelease
+        $RollbackArgs = @("setup")
+        if ($NoService) { $RollbackArgs += "--no-service" }
+        & (Join-Path $BinDir "adc-node.cmd") @RollbackArgs | Out-Null
+        Fail "Device setup failed. The previous release was restored."
+      }
+      Fail "Device setup failed. Installed files and any completed pairing were kept. Retry with: & '$(Join-Path $BinDir 'adc-node.cmd')' setup"
+    }
+  }
+
+  Write-Host ""
+  Write-Host "Installed. Commands are ready: adc / adc-node"
   if ($CliOnly) {
     Write-Host "Status: & '$(Join-Path $BinDir 'adc.cmd')' status --json"
   } else {

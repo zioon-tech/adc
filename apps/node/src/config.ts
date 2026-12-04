@@ -45,7 +45,9 @@ export const LocalAbsolutePathSchema = z
 
 const ProviderBaseSchema = z.object({
   providerId: McpProviderIdSchema,
-  name: z.string().trim().min(1).max(128)
+  name: z.string().trim().min(1).max(128),
+  // Opt-in only: context is derived from a validated invocation, never args.
+  executionContext: z.literal("adc-v1").optional()
 });
 
 export const McpProviderConfigSchema = z.discriminatedUnion("transport", [
@@ -54,7 +56,12 @@ export const McpProviderConfigSchema = z.discriminatedUnion("transport", [
     command: z.string().min(1).max(4096),
     args: z.array(z.string().max(8192)).max(128).default([]),
     env: z.record(z.string().regex(/^[A-Z_][A-Z0-9_]*$/), z.string().max(32_768)).default({}),
-    cwd: LocalAbsolutePathSchema.optional()
+    cwd: LocalAbsolutePathSchema.optional(),
+    package: z.object({
+      version: z.string().min(1).max(64),
+      sha256: z.string().regex(/^[a-f0-9]{64}$/),
+      previousSha256: z.string().regex(/^[a-f0-9]{64}$/).optional()
+    }).strict().optional()
   }).strict(),
   ProviderBaseSchema.extend({
     transport: z.literal("http"),
@@ -101,6 +108,17 @@ export const ConfigSchema = z
     stateDirectory: z.string(),
     accessMode: AccessModeSchema.default("selected"),
     sharing: SharingConfigSchema,
+    workspace: z.object({
+      enabled: z.boolean().default(false),
+      // Read-only compatibility for candidate configurations; never used at runtime.
+      // `workspace on` removes the legacy backend configuration.
+      localToolsOrigin: z.string().url().refine(value => {
+        const url = new URL(value);
+        return url.protocol === "http:" && ["127.0.0.1", "[::1]"].includes(url.hostname)
+          && !url.username && !url.password && !url.search && !url.hash && url.pathname === "/";
+      }, "Use an explicit HTTP loopback origin.").optional(),
+      sshRoots: z.record(RootIdSchema, z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$/)).default({})
+    }).strict().default({ enabled: false, sshRoots: {} }),
     roots: z
       .array(
         z

@@ -11,6 +11,8 @@ import {
 import { ProtocolError, type ToolCapability, type ToolId } from "@adc/protocol";
 import type { Authentication } from "./auth.ts";
 import { effectiveCapability } from "./resource-management.ts";
+import { registerAccountOidcLogin } from "./account-oidc-login.ts";
+import { registerLoopbackLoginOrigin } from "./loopback-login-origin.ts";
 
 export type Principal =
   | {
@@ -21,7 +23,8 @@ export type Principal =
       personalAccountId?: string;
       team?: TeamAccount;
     }
-  | { kind: "agent"; accountId: string; grantId: string; credentialId?: string; clientId?: string }
+  | { kind: "agent"; accountId: string; grantId: string; credentialId?: string; clientId?: string;
+      userId?: string; oauthBindingGeneration?: string; oauthScopes?: string[] }
   | { kind: "pat"; accountId: string; patId: string; readOnly: boolean;
       userId?: string; personalAccountId?: string; team?: TeamAccount };
 
@@ -139,7 +142,8 @@ export function createAccessService(
             claims.adc_binding
           );
           return binding && await activeAgent(binding.accountId, binding.grantId)
-            ? { kind: "agent", ...binding, clientId: claims.client_id } : undefined;
+            ? { kind: "agent", ...binding, clientId: claims.client_id, userId: claims.sub,
+                 oauthBindingGeneration: claims.adc_binding, oauthScopes: claims.scope.split(" ") } : undefined;
         }
         const credential = await identity.authenticateCredential(token);
         if (credential && await activeAgent(credential.accountId, credential.grantId))
@@ -169,6 +173,8 @@ export function createAccessService(
 
 export function registerAuthenticationRoutes(app: FastifyInstance, access: AccessService) {
   const { authentication } = access;
+  registerLoopbackLoginOrigin(app, authentication.origin);
+  registerAccountOidcLogin(app, authentication);
   app.addContentTypeParser(
     "application/x-www-form-urlencoded",
     { parseAs: "string" },
@@ -207,6 +213,7 @@ export function registerAuthenticationRoutes(app: FastifyInstance, access: Acces
     }
   });
   app.get("/api/v1/auth/config", async () => ({
+    appName: authentication.appName,
     registrationEnabled: authentication.registrationEnabled,
     passwordResetEnabled: authentication.passwordResetEnabled,
     githubEnabled: authentication.githubEnabled,
@@ -224,7 +231,7 @@ export function registerAuthenticationRoutes(app: FastifyInstance, access: Acces
   app.get("/.well-known/oauth-protected-resource/mcp", async () => ({
     resource: authentication.resource,
     authorization_servers: [authentication.issuer],
-    scopes_supported: ["adc:tools", "offline_access"],
+    scopes_supported: ["adc:tools", "adc:workspace", "offline_access"],
     bearer_methods_supported: ["header"],
     resource_name: "Agent Device Cloud"
   }));

@@ -1,4 +1,6 @@
 import { createHash, createPublicKey, randomBytes, timingSafeEqual } from "node:crypto";
+import { WorkspaceStore } from "@adc/db";
+import { registerWorkspaceRoutes } from "./workspace-routes.ts";
 import { realpath } from "node:fs/promises";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -79,6 +81,7 @@ import {
 } from "./distribution.ts";
 import { NodeWakeHub } from "./node-wake.ts";
 import { TaskWaitHub } from "./task-wait.ts";
+import { InvocationOutputHub, registerInvocationOutput } from "./invocation-output.ts";
 import { PublicSite, type HostedAnalyticsOptions } from "./public-site.ts";
 import type { AssetStore } from "./asset-store.ts";
 import type { TransferBlobStore } from "./transfer-store.ts";
@@ -113,6 +116,10 @@ export interface ControlPlaneOptions {
   maxTransferBytes?: number;
   storagePolicy?: Partial<StoragePolicy>;
   storageMinFreeBytes?: number;
+  workspaceEnabled?: boolean;
+  workspaceMetadata?: WorkspaceStore;
+  workspaceOrigins?: string[];
+  workspaceDirectOrigins?: string[];
 }
 
 function invocationPath(invocation: Invocation, node: NodeRecord | undefined): string | undefined {
@@ -445,7 +452,9 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
     ? new URL(options.analytics.scriptUrl).origin
     : undefined;
   await app.register(fastifyWebsocket, {
-    options: { maxPayload: 1024 },
+    // Invocation output is independent of workspace connections. Its bounded
+    // frames must also pass the WebSocket library's limit before route parsing.
+    options: { maxPayload: options.workspaceEnabled ? 1500000 : 100000 },
     preClose(done) {
       for (const socket of this.websocketServer.clients) socket.terminate();
       this.websocketServer.close(done);
@@ -613,6 +622,7 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
   }
   const principals = new WeakMap<FastifyRequest, Principal>();
   const nodeAccounts = new WeakMap<FastifyRequest, string>();
+  const nodeProofKeys = new WeakMap<FastifyRequest, string>();
   const nodeWakeGenerations = new WeakMap<FastifyRequest, number>();
   const accountOf = (request: FastifyRequest) => principals.get(request)!.accountId;
   const collaboration = options.access.collaboration
@@ -1070,6 +1080,7 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
       return apiError(reply, 409, ErrorCodes.CONFLICT, "device proof was already used");
     }
     nodeAccounts.set(request, node.accountId);
+    nodeProofKeys.set(request, node.publicKey);
     if (wakeGeneration !== undefined) nodeWakeGenerations.set(request, wakeGeneration);
     if (
       node.capability &&
@@ -1094,6 +1105,13 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
       const { nodeId } = z.object({ nodeId: z.string() }).parse(request.params);
       wakeHub.connect(nodeId, socket, nodeWakeGenerations.get(request));
     }
+  });
+
+  if (options.workspaceEnabled) await registerWorkspaceRoutes(app, {
+    store: options.store, access: options.access, requireNode,
+    ...(options.workspaceOrigins ? { origins: options.workspaceOrigins } : {}),
+    directOrigins: options.workspaceDirectOrigins ?? [],
+    metadata: options.workspaceMetadata ?? new WorkspaceStore(options.access.identity.pool)
   });
 
   app.setErrorHandler((error, _request, reply) => {
@@ -1754,6 +1772,7 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
         return apiError(reply, 409, ErrorCodes.LEASE_EXPIRED, "lease is invalid or superseded");
       }
       taskWaitHub.notify(completed.dispatchId);
+      outputHub.notify(completed.invocation.invocationId);
       const transfer = await options.store.reconcileTransfer(completed.dispatchId, now());
       if (transfer) {
         taskWaitHub.notify(transfer.transferId);
@@ -2172,6 +2191,7 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
   );
 
   const taskWaitHub = new TaskWaitHub();
+  const outputHub = new InvocationOutputHub();
   const waitQuery = z.object({ waitMs: z.coerce.number().pipe(WaitMsSchema).default(0) });
 
   async function authorizeTask(
@@ -2865,6 +2885,12 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
       });
     }
     const timestamp = now().toISOString();
+    if (node.capability?.tools.some(tool => tool.name === invocation.tool && tool.outputStreaming)) {
+      const rootId = (invocation.args as Record<string, unknown>).rootId;
+      const root = node.capability.roots.find(root => root.rootId === rootId);
+      if (!root) throw new ProtocolError(ErrorCodes.DENIED, "Output requires an authorized root.", false);
+      outputHub.bindRoot(invocation.invocationId, sha256(root));
+    }
     const dispatch: DispatchRecord = {
       dispatchId: createId("dsp"),
       invocation,
@@ -2916,6 +2942,45 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
       requestSignal(request, reply)
     )
   );
+
+  async function outputTask(invocationId: string): Promise<DispatchRecord> {
+    const task = await options.store.getDispatchByInvocation(invocationId);
+    const node = task && await options.store.getNode(task.nodeId);
+    if (!task || !node || !(await dispatchAuthorized(task)))
+      throw new ProtocolError(ErrorCodes.DENIED, "Output authorization changed.", false);
+    const rootId = (task.invocation.args as Record<string, unknown>).rootId;
+    const grant = await options.store.getGrant(task.invocation.authorization.grantId);
+    if (typeof rootId !== "string" || !grant
+      || !task.invocation.authorization.rootIds.includes(rootId)
+      || (grant.rootAccess !== "all" && !grant.rootIds.includes(rootId)))
+      throw new ProtocolError(ErrorCodes.DENIED, "Original output root grant changed.", false);
+    const root = effectiveCapability(node)?.roots.find(root => root.rootId === rootId);
+    if (!root) throw new ProtocolError(ErrorCodes.DENIED, "Output root changed.", false);
+    outputHub.assertRoot(invocationId, sha256(root));
+    return task;
+  }
+  await registerInvocationOutput(app, {
+    hub: outputHub, requireNode, requireAuthenticated,
+    async authorizePublisher(request, invocationId, lease, expectedKey) {
+      const task = await outputTask(invocationId);
+      const { nodeId } = request.params as { nodeId: string };
+      const node = await options.store.getNode(nodeId);
+      if (!node || node.publicKey !== nodeProofKeys.get(request)
+        || (expectedKey && expectedKey !== node.publicKey) || task.nodeId !== nodeId
+        || task.dispatchId !== lease.dispatchId || task.leaseToken !== lease.leaseToken
+        || task.status !== "running" || !task.leaseExpiresAt
+        || Date.parse(task.leaseExpiresAt) <= now().getTime())
+        throw new ProtocolError(ErrorCodes.LEASE_EXPIRED, "Output publisher lease changed.", false);
+      return node.publicKey;
+    },
+    async readResult(request, invocationId) {
+      const principal = await options.access.authenticate(request);
+      if (!principal) throw new ProtocolError(ErrorCodes.DENIED, "Output credential expired or was revoked.", false);
+      const task = await outputTask(invocationId);
+      await authorizeTask(principal, task, true);
+      return projectedTaskResult(task);
+    }
+  });
 
   function visibleTask(request: FastifyRequest, dispatch: DispatchRecord | undefined) {
     const principal = principals.get(request)!;
@@ -3564,7 +3629,10 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
       ) {
         throw new ProtocolError(ErrorCodes.DENIED, "Task is not visible.", false);
       }
-      z.object({}).strict().parse(request.body);
+      const { retireInput } = z
+        .object({ retireInput: z.boolean().optional() })
+        .strict()
+        .parse(request.body);
       if (["queued", "leased", "running", "cancel_requested"].includes(dispatch.status)) {
         throw new ProtocolError(
           ErrorCodes.CONFLICT,
@@ -3572,8 +3640,12 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
           false
         );
       }
-      await options.store.acknowledgeResult(invocationId, now());
-      return { accepted: true };
+      const inputRetirementAccepted = await options.store.acknowledgeResult(
+        invocationId,
+        now(),
+        retireInput
+      );
+      return { accepted: true, ...(retireInput ? { inputRetirementAccepted } : {}) };
     }
   );
 
@@ -3746,6 +3818,7 @@ export async function createControlPlane(options: ControlPlaneOptions): Promise<
     if (cleanupTimer) clearInterval(cleanupTimer);
     await cleanupRunning;
     taskWaitHub.close();
+    outputHub.close();
     wakeHub.close();
     await options.store.close();
   });

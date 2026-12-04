@@ -23,7 +23,7 @@
         "type": "object",
         "properties": {
           "rootId": {
-            "$ref": "#/$defs/__schema15"
+            "$ref": "#/$defs/__schema16"
           },
           "path": {
             "type": "string",
@@ -79,6 +79,54 @@
         ]
       }
     },
+    "workspace": {
+      "type": "object",
+      "properties": {
+        "protocolVersion": {
+          "type": "string",
+          "const": "0.1"
+        },
+        "files": {
+          "type": "boolean"
+        },
+        "terminal": {
+          "type": "string",
+          "enum": [
+            "none",
+            "pipe",
+            "pty"
+          ]
+        },
+        "maxFileChunkBytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 1048576
+        },
+        "maxTerminalFrameBytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 262144
+        },
+        "generation": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "maxFileUploadBytes": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 67108864
+        }
+      },
+      "required": [
+        "protocolVersion",
+        "files",
+        "terminal",
+        "maxFileChunkBytes",
+        "maxTerminalFrameBytes"
+      ],
+      "additionalProperties": false
+    },
     "collaboration": {
       "type": "object",
       "properties": {
@@ -109,7 +157,7 @@
           "maxItems": 64,
           "type": "array",
           "items": {
-            "$ref": "#/$defs/__schema16"
+            "$ref": "#/$defs/__schema17"
           }
         }
       },
@@ -171,8 +219,11 @@
         "outputSchema": {
           "$ref": "#/$defs/__schema13"
         },
-        "provider": {
+        "outputStreaming": {
           "$ref": "#/$defs/__schema14"
+        },
+        "provider": {
+          "$ref": "#/$defs/__schema15"
         }
       },
       "required": [
@@ -322,6 +373,9 @@
       "$ref": "#/$defs/__schema10"
     },
     "__schema14": {
+      "type": "boolean"
+    },
+    "__schema15": {
       "type": "object",
       "properties": {
         "kind": {
@@ -351,15 +405,15 @@
       ],
       "additionalProperties": false
     },
-    "__schema15": {
+    "__schema16": {
       "type": "string",
       "pattern": "^root_[a-z0-9][a-z0-9_-]{2,127}$"
     },
-    "__schema16": {
+    "__schema17": {
       "type": "object",
       "properties": {
         "rootId": {
-          "$ref": "#/$defs/__schema15"
+          "$ref": "#/$defs/__schema16"
         },
         "path": {
           "type": "string",

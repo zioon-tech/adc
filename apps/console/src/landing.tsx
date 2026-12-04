@@ -6,6 +6,7 @@ import { CodeBlock, docsOrigin, useDocCopy } from "./docs-code.tsx";
 import { pluginHosts } from "./harness-plugins.tsx";
 import { PublicFooter, PublicHeader } from "./public-header.tsx";
 import { PlatformTestingNotice } from "./platform-support.tsx";
+import { publicDownloadBase } from "./downloads.ts";
 
 type SessionLine =
   | { kind: "prompt" | "reply"; text: [string, string] }
@@ -208,7 +209,7 @@ export function Landing({ signedIn }: { signedIn: boolean }) {
         "Run one command on macOS, Linux or Windows, or install the Android app. The console gives you the exact command.",
         "在 macOS、Linux 或 Windows 上运行一条命令，或在 Android 上安装 App。控制台会生成完整命令。"
       ],
-      code: `curl -fsSL ${origin}/install.sh | sh -s -- \\\n  --url ${origin} --code PAIRING_CODE`
+      code: `curl -fsSL ${publicDownloadBase(origin)}/node/install.sh | sh -s -- \\\n  --url ${origin} --code PAIRING_CODE`
     },
     {
       title: ["Choose what to share", "选择开放范围"],
